@@ -33,7 +33,7 @@ const output = {
 };
 const reply = `\`\`\`json\n${JSON.stringify(output)}\n\`\`\``;
 const custom = { type: "custom", instructions: " Check output " } as const;
-const model = { providerID: "openai", id: "gpt", variant: "high" };
+const model = { providerID: "acme", id: "gpt", variant: "high" };
 
 function repository() {
   const directory = realpathSync(
@@ -402,14 +402,14 @@ await test("a review inherits the parent model, a chosen model, or the configure
   await inherit.rpc.wait({ sessionID: "ses_parent", turnID: first.turn.id });
   const bare = inherit.fake.addSession({
     id: "ses_bare",
-    model: { providerID: "openai", id: "gpt" },
+    model: { providerID: "acme", id: "gpt" },
   });
   const second = await inherit.rpc.start({
     sessionID: bare.id,
     target: custom,
   });
   deepEqual(inherit.fake.created[1]?.model, {
-    providerID: "openai",
+    providerID: "acme",
     id: "gpt",
   });
   inherit.fake.finish(second.delegateSessionID, "succeeded", reply);
@@ -439,7 +439,7 @@ await test("a review inherits the parent model, a chosen model, or the configure
   const kept = await configured.rpc.start({
     sessionID: "ses_parent",
     target: custom,
-    model: { providerID: "openai", id: "gpt", variant: "medium" },
+    model: { providerID: "acme", id: "gpt", variant: "medium" },
   });
   deepEqual(configured.fake.created[0]?.model, {
     providerID: "fixture",
@@ -464,7 +464,7 @@ await test("a review inherits the parent model, a chosen model, or the configure
   });
   const empty = configured.fake.addSession({
     id: "ses_empty",
-    model: { providerID: "openai", id: "gpt", variant: "" },
+    model: { providerID: "acme", id: "gpt", variant: "" },
   });
   const plain = await configured.rpc.start({
     sessionID: empty.id,

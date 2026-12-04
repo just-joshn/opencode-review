@@ -42,7 +42,7 @@ const report: Exited = {
 const inSession: FakeTuiOptions = {
   route: { type: "session", sessionID: "ses_parent" },
   sessions: { ses_parent: { directory: "/work" } },
-  model: { providerID: "openai", modelID: "gpt", variant: "high" },
+  model: { providerID: "acme", modelID: "gpt", variant: "high" },
 };
 
 function at<Item>(items: readonly Item[], index: number): Item {
@@ -187,7 +187,7 @@ await test("an inline review shows live progress and finishes with the result", 
       input: {
         sessionID: "ses_parent",
         target: { type: "uncommittedChanges" },
-        model: { id: "gpt", providerID: "openai", variant: "high" },
+        model: { id: "gpt", providerID: "acme", variant: "high" },
       },
       options: { location: { directory: "/work" } },
     },
@@ -246,7 +246,7 @@ await test("a review cannot be started again while one is running", async (t) =>
 await test("starting from the home screen creates a session and opens it", async (t) => {
   const { fake } = boot(t, {
     route: { type: "home" },
-    model: { providerID: "openai", modelID: "gpt" },
+    model: { providerID: "acme", modelID: "gpt" },
   });
   fake.script.start = () => Promise.resolve(run);
   fake.script.wait = () => Promise.resolve(report);
@@ -254,13 +254,13 @@ await test("starting from the home screen creates a session and opens it", async
   deepEqual(fake.sessionsCreated, [
     {
       location: { directory: "/default" },
-      model: { id: "gpt", providerID: "openai" },
+      model: { id: "gpt", providerID: "acme" },
     },
   ]);
   deepEqual(at(fake.calls.start, 0).input, {
     sessionID: "ses_created",
     target: { type: "custom", instructions: "Check error handling" },
-    model: { id: "gpt", providerID: "openai" },
+    model: { id: "gpt", providerID: "acme" },
   });
   deepEqual(fake.navigations, [{ type: "session", sessionID: "ses_created" }]);
 });

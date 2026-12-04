@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import tempfile
@@ -275,31 +276,75 @@ def verify_rpc():
     return parent
 
 
-def verify_cli():
+def cli(*args, stdin=None, timeout=60):
     env = {**ENV, "OPENCODE_REVIEW_SERVER": BASE}
-    proc = subprocess.run(
-        ["node", str(ROOT / "src/cli.mjs"), "--uncommitted", "--json", "--ephemeral",
-         "-o", str(OUTPUT / "last.txt")],
-        cwd=REPO, env=env, encoding="utf8", stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60,
+    return subprocess.run(
+        ["node", str(ROOT / "src/cli.mjs"), *args],
+        cwd=REPO, env=env, encoding="utf8", input=stdin,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
     )
+
+
+def verify_cli():
+    last = OUTPUT / "last.txt"
+    proc = cli("Fixture tool review", "--json", "--ephemeral", "-o", str(last))
     (OUTPUT / "cli.stdout").write_text(proc.stdout)
     (OUTPUT / "cli.stderr").write_text(proc.stderr)
-    assert proc.returncode == 0, proc.stderr
-    entered, exited = [json.loads(line) for line in proc.stdout.splitlines()]
-    assert entered["type"] == "review.entered" and exited["type"] == "review.exited"
-    assert exited["review_output"] == FINDING
-    assert (OUTPUT / "last.txt").read_text() == exited["text"]
-    call(f"/api/session/{entered['delegateSessionID']}", code=404)
-    call(f"/api/session/{entered['sessionID']}", code=404)
-    proc = subprocess.run(
-        ["node", str(ROOT / "src/cli.mjs"), "--worktree=fixture-review", "--base", "main", "--json", "--ephemeral"],
-        cwd=REPO, env=env, encoding="utf8", stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60,
-    )
-    (OUTPUT / "worktree.stdout").write_text(proc.stdout)
-    (OUTPUT / "worktree.stderr").write_text(proc.stderr)
-    assert proc.returncode == 0, proc.stderr
-    entered, exited = [json.loads(line) for line in proc.stdout.splitlines()]
-    assert entered["directory"] != str(REPO) and exited["turn"]["status"] == "completed"
+    assert proc.returncode == 0 and proc.stderr == "", proc.stderr
+    events = [json.loads(line) for line in proc.stdout.splitlines()]
+    assert [event["type"] for event in events] == [
+        "thread.started", "turn.started", "item.started", "item.completed", "item.completed", "turn.completed",
+    ], events
+    started, completed, message = events[2]["item"], events[3]["item"], events[4]["item"]
+    assert started["type"] == "command_execution" and started["status"] == "in_progress" and started["id"] == "item_0", started
+    assert completed["command"] == "git status --short" and completed["exit_code"] == 0 and completed["status"] == "completed", completed
+    assert "MM data.txt" in completed["aggregated_output"], completed
+    assert message["type"] == "agent_message" and message["id"] == "item_1" and "Fixture review finding." in message["text"], message
+    assert events[5]["usage"] == {
+        "input_tokens": 0, "cached_input_tokens": 0, "cache_write_input_tokens": 0,
+        "output_tokens": 0, "reasoning_output_tokens": 0,
+    }
+    assert last.read_text() == message["text"]
+    call(f"/api/session/{events[0]['thread_id']}", code=404)
+
+    human = cli("Fixture tool review", "--ephemeral")
+    assert human.returncode == 0, human.stderr
+    assert "Fixture review finding." in human.stdout and "tokens used" not in human.stderr
+    assert human.stderr.startswith("OpenCode Review v0.1.0\n--------\nworkdir: "), human.stderr
+    for fragment in ["model: parent\nprovider: fixture\n", "session id: ses_", "user\nFixture tool review\n",
+                     "exec\ngit status --short in ", " succeeded in ", "opencode\nFixture review finding."]:
+        assert fragment in human.stderr, (fragment, human.stderr)
+
+    failed = cli("Fixture model failure", "--ephemeral", "-o", str(last))
+    assert failed.returncode == 1 and failed.stdout == "" and last.read_text() == "", failed
+    assert failed.stderr.count("ERROR: ") == 2 and "Review was interrupted." in failed.stderr, failed.stderr
+    empty = cli("Fixture empty review", "--ephemeral", "-o", str(last))
+    assert empty.returncode == 0 and "Review was interrupted." in empty.stdout and last.read_text() == empty.stdout.rstrip("\n"), empty
+
+    worktree = cli("--worktree=fixture-review", "--base", "main")
+    assert worktree.returncode == 1 and worktree.stderr == "Error: `--worktree` is not supported for code review\n", worktree
+    usage = cli("a", "b")
+    assert usage.returncode == 2 and usage.stderr.startswith("error: unexpected argument 'b' found"), usage
+    outside = subprocess.run(
+        ["node", str(ROOT / "src/cli.mjs"), "--uncommitted"], cwd=FIXTURE, env={**ENV, "OPENCODE_REVIEW_SERVER": BASE},
+        encoding="utf8", stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+    assert outside.returncode == 1 and outside.stderr == "Not inside a trusted directory and --skip-git-repo-check was not specified.\n", outside
+
+    WAITING.clear()
+    RELEASE.clear()
+    env = {**ENV, "OPENCODE_REVIEW_SERVER": BASE}
+    process = subprocess.Popen(["node", str(ROOT / "src/cli.mjs"), "Fixture interrupt review", "--ephemeral", "-o", str(last)],
+                               cwd=REPO, env=env, encoding="utf8", stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        assert WAITING.wait(30), "The CLI did not reach the blocking fixture"
+        process.send_signal(signal.SIGINT)
+        out, err = process.communicate(timeout=60)
+    finally:
+        RELEASE.set()
+        if process.poll() is None:
+            process.kill()
+    assert process.returncode == 1 and out == "" and last.read_text() == "", (process.returncode, out, err)
+    assert err.rstrip().endswith("opencode\nReview was interrupted. Please re-run /review and wait for it to complete.\nturn interrupted"), err
 
 
 def interrupt_active_review(parent, tmux, see, pane):

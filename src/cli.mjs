@@ -41,6 +41,15 @@ const sessionResponse = z.object({
       .optional(),
   }),
 });
+const defaultModelResponse = z.object({
+  data: z
+    .object({
+      id: z.string(),
+      providerID: z.string(),
+      variant: z.string().optional(),
+    })
+    .optional(),
+});
 const rpcResponse = z.object({ output: z.unknown() });
 const admittedReview = z.looseObject({
   delegateSessionID: z.string(),
@@ -265,6 +274,10 @@ function modelOption(text) {
   return { providerID, id, ...(variant === undefined ? {} : { variant }) };
 }
 
+/** @param {string} directory */
+const location = (directory) =>
+  `?location%5Bdirectory%5D=${encodeURIComponent(directory)}`;
+
 /** @param {string} text */
 const toStdout = (text) => {
   process.stdout.write(text);
@@ -323,7 +336,7 @@ async function review(options, target, lastMessage) {
       rpcResponse.parse(
         await request(
           "POST",
-          `/api/rpc/review/${method}?location%5Bdirectory%5D=${encodeURIComponent(directory)}`,
+          `/api/rpc/review/${method}${location(directory)}`,
           signal,
           { input },
         ),
@@ -336,7 +349,15 @@ async function review(options, target, lastMessage) {
     ).data;
     sessionID = session.id;
     const parent = session.id;
-    const effective = session.model;
+    const effective =
+      session.model ??
+      (await request(
+        "GET",
+        `/api/model/default${location(directory)}`,
+        before.signal,
+      )
+        .then((response) => defaultModelResponse.parse(response).data)
+        .catch(() => undefined));
     reporter.start({
       sessionID: parent,
       model: effective?.id ?? "default",

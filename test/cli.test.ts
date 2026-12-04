@@ -76,11 +76,14 @@ if (args.includes("DELETE")) {
   }
   process.exit(0);
 }
-if (path === "/api/session") {
+if (path.startsWith("/api/model/default")) {
+  if (mode === "no-default") process.exit(1);
+  reply({ data: { id: "fallback", providerID: "acme" } });
+} else if (path === "/api/session") {
   if (mode === "hang-session") await hang();
   if (mode === "garbage") process.stdout.write("not json\\n");
   else if (mode === "bad-session") reply({ data: {} });
-  else if (mode === "no-model") reply({ data: { id: "ses_parent" } });
+  else if (mode === "no-model" || mode === "no-default") reply({ data: { id: "ses_parent" } });
   else reply({ data: { id: "ses_parent", model: process.env.FAKE_MODEL ? JSON.parse(process.env.FAKE_MODEL) : { providerID: "fixture", id: "parent", variant: "high" } } });
 } else if (path.startsWith("/api/rpc/review/start")) {
   if (mode === "unavailable" && count("starts") <= 2) {
@@ -416,7 +419,13 @@ await test("the header names the model, the provider and the variant of the sess
     },
   });
   match(plain.stderr, /model: m1\nprovider: acme\nreasoning effort: none\n/);
-  const unknown = await review("no-model", [skip, "--uncommitted"]);
+  const fallback = await review("no-model", [skip, "--uncommitted"]);
+  match(
+    fallback.stderr,
+    /model: fallback\nprovider: acme\nreasoning effort: none\n/,
+  );
+  const unknown = await review("no-default", [skip, "--uncommitted"]);
+  equal(unknown.code, 0);
   match(
     unknown.stderr,
     /model: default\nprovider: default\nreasoning effort: none\n/,

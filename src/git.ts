@@ -23,6 +23,8 @@ async function git(
       "core.hooksPath=/dev/null",
       "-c",
       "core.fsmonitor=false",
+      "-c",
+      "log.showSignature=false",
       "--no-pager",
       ...args,
     ],
@@ -201,5 +203,31 @@ export async function inspectGit(
       throw new Error(`Unsupported review Git option: ${arg}`);
     }
   }
-  return git(directory, [command, ...defaults, ...parameters], signal);
+  const filters = await tryGit(
+    directory,
+    [
+      "config",
+      "--show-scope",
+      "--get-regexp",
+      String.raw`^filter\..+\.(clean|smudge|process)$`,
+    ],
+    signal,
+  );
+  const repositoryFilters = new Set(
+    (filters?.split("\n") ?? []).flatMap((line) => {
+      const name = /^(?:local|worktree)\s+filter\.(\S+)\.\w+\s/.exec(line)?.[1];
+      return name === undefined ? [] : [name];
+    }),
+  );
+  const disabled = [...repositoryFilters].flatMap((name) =>
+    ["clean", "smudge", "process", "required"].flatMap((key) => [
+      "-c",
+      `filter.${name}.${key}=${key === "required" ? "false" : ""}`,
+    ]),
+  );
+  return git(
+    directory,
+    [...disabled, command, ...defaults, ...parameters],
+    signal,
+  );
 }

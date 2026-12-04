@@ -1,0 +1,368 @@
+import base64
+import concurrent.futures
+import contextlib
+import http.server
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+
+ROOT = Path(os.environ.get("REVIEW_PLUGIN", Path(__file__).resolve().parents[1]))
+OUTPUT = Path(os.environ["REVIEW_CAPTURE"])
+OUTPUT.mkdir(parents=True)
+FIXTURE = Path(tempfile.mkdtemp(prefix="review-native-", dir=os.environ.get("REVIEW_TMP")))
+HOME = FIXTURE / "home"
+REPO = FIXTURE / "project"
+HOME.mkdir()
+REPO.mkdir()
+ENV = {
+    "PATH": os.environ["PATH"], "HOME": str(HOME), "TMPDIR": str(FIXTURE),
+    "XDG_CONFIG_HOME": str(HOME / "config"), "XDG_DATA_HOME": str(HOME / "data"),
+    "XDG_STATE_HOME": str(HOME / "state"), "XDG_CACHE_HOME": str(HOME / "cache"),
+    "OPENCODE_DISABLE_MODELS_FETCH": "1", "OPENCODE_DISABLE_AUTOUPDATE": "1",
+    "REVIEW_FIXTURE_KEY": "fixture-credential", "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": os.devnull, "TERM": "xterm-256color", "LANG": "en_US.UTF-8",
+    "OPENCODE_PASSWORD": secrets.token_urlsafe(32),
+}
+REQUESTS = []
+RPC = []
+WAITING = threading.Event()
+RELEASE = threading.Event()
+FINDING = {
+    "findings": [{
+        "title": "[P1] Keep the input", "body": "Fixture review detail.",
+        "confidence_score": 0.75, "priority": 1,
+        "code_location": {"absolute_file_path": str(REPO / "data.txt"), "line_range": {"start": 1, "end": 1}},
+    }],
+    "overall_correctness": "patch is incorrect", "overall_explanation": "Fixture review finding.",
+    "overall_confidence_score": 0.75,
+}
+
+
+class Provider(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        REQUESTS.append(request)
+        messages = request["messages"]
+        text = json.dumps(messages, ensure_ascii=False)
+        tool_request = "Fixture tool review" in text
+        denial_request = "Fixture denied read" in text
+        tool_done = any(item["role"] == "tool" for item in messages)
+        if ("Fixture interrupt review" in text or "Fixture missing reviewer" in text) and request["model"] == "reviewer":
+            WAITING.set()
+            RELEASE.wait(25)
+            return
+        if "Fixture model failure" in text and request["model"] == "reviewer":
+            self.send_error(400, "Fixture failure")
+            return
+        if (tool_request or denial_request) and not tool_done:
+            tool = "read" if denial_request else "review_git"
+            arguments = {"path": str(REPO / ".env")} if denial_request else {"args": ["status"]}
+            delta = {"tool_calls": [{
+                "index": 0, "id": "call_fixture", "type": "function",
+                "function": {"name": tool, "arguments": json.dumps(arguments)},
+            }]}
+            finish = "tool_calls"
+        else:
+            if request["model"] == "parent":
+                answer = "Fixture parent response."
+            elif "Fixture priority review" in text:
+                answer = json.dumps({**FINDING, "findings": [{k: v for k, v in FINDING["findings"][0].items() if k != "priority"}]})
+            else:
+                answer = "```json\n" + json.dumps(FINDING) + "\n```"
+            delta, finish = {"content": answer}, "stop"
+        base = {"id": "chunk_fixture", "object": "chat.completion.chunk", "created": 1, "model": request["model"]}
+        chunks = [
+            {**base, "choices": [{"index": 0, "delta": {"role": "assistant", **delta}, "finish_reason": None}]},
+            {**base, "choices": [{"index": 0, "delta": {}, "finish_reason": finish}]},
+        ]
+        payload = ("".join("data: " + json.dumps(chunk) + "\n\n" for chunk in chunks) + "data: [DONE]\n\n").encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        with contextlib.suppress(BrokenPipeError):
+            self.wfile.write(payload)
+
+    def log_message(self, *args):
+        pass
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], cwd=REPO, env=ENV, text=True).strip()
+
+
+def call(path, payload=None, method=None, code=None):
+    request = urllib.request.Request(
+        BASE + path, method=method,
+        data=None if payload is None else json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json", "Authorization": "Basic " +
+                 base64.b64encode(("opencode:" + ENV["OPENCODE_PASSWORD"]).encode()).decode()},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=35) as response:
+            status, text = response.status, response.read()
+    except urllib.error.HTTPError as error:
+        status, text = error.code, error.read()
+    data = json.loads(text) if text else None
+    RPC.append({"path": path, "payload": payload, "status": status, "data": data})
+    assert status == code if code is not None else 200 <= status < 300, (path, status, data)
+    return data
+
+
+def rpc(method, **payload):
+    return call(f"/api/rpc/review/{method}?location%5Bdirectory%5D={REPO}", {"input": payload})["output"]
+
+
+def wait_review(parent, run):
+    assert run["reviewThreadId"] == parent and run["sessionID"] == parent
+    assert run["delegateSessionID"] != parent and run["turn"]["status"] == "inProgress"
+    return rpc("wait", sessionID=parent, turnID=run["turn"]["id"])
+
+
+def session():
+    return call("/api/session", {"location": {"directory": str(REPO)}, "model": {"providerID": "fixture", "id": "parent"}})["data"]["id"]
+
+
+def verify_rpc():
+    parent = session()
+    call(f"/api/session/{parent}/prompt", {"text": "Parent-only evidence."})
+    call(f"/api/experimental/session/{parent}/wait", {})
+    call(f"/api/experimental/session/{parent}/instructions/entries/review-test",
+         {"value": "Fixture parent keyed instruction."}, method="PUT")
+    for target, delivery in [
+        ({"type": "uncommittedChanges"}, "detached"),
+        ({"type": "baseBranch", "branch": " "}, "inline"),
+    ]:
+        try:
+            rpc("start", sessionID=parent, target=target, delivery=delivery)
+        except AssertionError as error:
+            assert "input" in str(error) or "invalid_request" in str(error), error
+        else:
+            raise AssertionError("Invalid request was accepted")
+    run = rpc("start", sessionID=parent, target={"type": "custom", "instructions": " Fixture tool review "}, delivery=None)
+    result = wait_review(parent, run)
+    assert result["turn"]["status"] == "completed", result
+    assert result["review_output"] == FINDING, result
+    assert "Fixture review finding." in result["text"]
+    review_requests = [item for item in REQUESTS if item["model"] == "reviewer"]
+    assert len(review_requests) == 2, review_requests
+    assert all("Parent-only evidence." not in json.dumps(item["messages"]) for item in review_requests)
+    assert any("Fixture project instructions." in json.dumps(item["messages"]) for item in review_requests)
+    assert any("Fixture parent keyed instruction." in json.dumps(item["messages"]) for item in review_requests)
+    assert any("# Review guidelines:" in json.dumps(item["messages"]) for item in review_requests)
+    tool_names = {tool["function"]["name"] for tool in review_requests[0]["tools"]}
+    assert "review_git" in tool_names and not {"bash", "task", "edit", "webfetch"} & tool_names
+    assert "MM data.txt" in json.dumps(review_requests[-1]["messages"]), review_requests[-1]
+    assert "?? untracked.txt" in json.dumps(review_requests[-1]["messages"])
+    assert rpc("status", sessionID=parent)["latest"] == result
+    assert rpc("wait", sessionID=parent, reviewThreadId=run["delegateSessionID"]) == result
+    call(f"/api/session/{parent}/prompt", {"text": "Use the first review finding."})
+    call(f"/api/experimental/session/{parent}/wait", {})
+    assert any("<user_action>" in json.dumps(item["messages"]) and "Keep the input" in json.dumps(item["messages"])
+               for item in REQUESTS if item["model"] == "parent")
+    fork = call(f"/api/session/{parent}/fork", {})["data"]["id"]
+    fork_review = rpc("status", sessionID=fork)["latest"]
+    assert fork != parent and fork_review["sessionID"] == fork and fork_review["review_output"] == FINDING
+    branches = rpc("targets", kind="branch")
+    assert branches["currentBranch"] == "main" and branches["branches"] == ["main"], branches
+    assert len(rpc("targets", sessionID=parent, kind="commit")["commits"]) == 1
+    priority = rpc("start", sessionID=parent, target={"type": "custom", "instructions": "Fixture priority review"})
+    priority_result = wait_review(parent, priority)
+    assert priority_result["review_output"]["findings"] == []
+    assert '"title": "[P1] Keep the input"' in priority_result["text"]
+    active = rpc("start", sessionID=parent, target={"type": "custom", "instructions": "Fixture interrupt review"})
+    assert WAITING.wait(12), "Model did not enter the blocking fixture"
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        cancellation = pool.submit(rpc, "cancel", sessionID=parent, delegateSessionID=active["delegateSessionID"])
+        assert cancellation.result(timeout=12)["interrupted"]
+        RELEASE.set()
+    interrupted = wait_review(parent, active)
+    assert interrupted["turn"]["status"] == "interrupted", interrupted
+    assert interrupted["review"] == "Reviewer failed to output a response."
+    assert "Review was interrupted" in interrupted["text"]
+    denied = rpc("start", sessionID=parent, target={"type": "custom", "instructions": "Fixture denied read"})
+    assert wait_review(parent, denied)["turn"]["status"] == "completed"
+    denied_output = json.dumps([message for message in REQUESTS[-1]["messages"] if message["role"] == "tool"])
+    assert "permission" in denied_output.lower() and "REVIEW_PRIVATE_FIXTURE" not in denied_output, denied_output
+    failed = rpc("start", sessionID=parent, target={"type": "custom", "instructions": "Fixture model failure"})
+    assert wait_review(parent, failed)["turn"]["status"] == "failed"
+    WAITING.clear()
+    RELEASE.clear()
+    missing = rpc("start", sessionID=parent, target={"type": "custom", "instructions": "Fixture missing reviewer"})
+    try:
+        assert WAITING.wait(12)
+        call(f"/api/session/{missing['delegateSessionID']}", method="DELETE")
+        assert wait_review(parent, missing)["turn"]["status"] == "interrupted"
+        assert rpc("status", sessionID=parent)["active"] is None
+    finally:
+        RELEASE.set()
+    return parent
+
+
+def verify_cli():
+    env = {**ENV, "OPENCODE_REVIEW_SERVER": BASE}
+    proc = subprocess.run(
+        ["node", str(ROOT / "src/cli.mjs"), "--uncommitted", "--json", "--ephemeral",
+         "-o", str(OUTPUT / "last.txt")],
+        cwd=REPO, env=env, encoding="utf8", stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60,
+    )
+    (OUTPUT / "cli.stdout").write_text(proc.stdout)
+    (OUTPUT / "cli.stderr").write_text(proc.stderr)
+    assert proc.returncode == 0, proc.stderr
+    entered, exited = [json.loads(line) for line in proc.stdout.splitlines()]
+    assert entered["type"] == "review.entered" and exited["type"] == "review.exited"
+    assert exited["review_output"] == FINDING
+    assert (OUTPUT / "last.txt").read_text() == exited["text"]
+    call(f"/api/session/{entered['delegateSessionID']}", code=404)
+    call(f"/api/session/{entered['sessionID']}", code=404)
+    proc = subprocess.run(
+        ["node", str(ROOT / "src/cli.mjs"), "--worktree=fixture-review", "--base", "main", "--json", "--ephemeral"],
+        cwd=REPO, env=env, encoding="utf8", stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60,
+    )
+    (OUTPUT / "worktree.stdout").write_text(proc.stdout)
+    (OUTPUT / "worktree.stderr").write_text(proc.stderr)
+    assert proc.returncode == 0, proc.stderr
+    entered, exited = [json.loads(line) for line in proc.stdout.splitlines()]
+    assert entered["directory"] != str(REPO) and exited["turn"]["status"] == "completed"
+
+
+def verify_tui(parent):
+    server_name = f"review-probe-{os.getpid()}"
+    binary = shutil.which("tmux")
+    def tmux(*args):
+        return subprocess.check_output([binary, "-L", server_name, *args], cwd=REPO, env=ENV)
+    def pane():
+        return tmux("capture-pane", "-p", "-t", "review:0.0")
+    def see(pattern):
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            view = pane()
+            if re.search(pattern, view, flags=re.I):
+                (OUTPUT / "tui.log").open("ab").write(view + b"\n\n")
+                return
+            time.sleep(0.07)
+        raise AssertionError(f"Missing {pattern!r}: {view.decode()}")
+    try:
+        tmux("new-session", "-d", "-s", "review", "-x", "132", "-y", "47",
+             f"exec opencode --server {BASE} --session {parent}")
+        see(rb"OpenCode|review")
+        tmux("send-keys", "-t", "review:0.0", "-l", "/review")
+        see(rb"review my current changes and find issues")
+        tmux("send-keys", "-t", "review:0.0", "Enter")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            view = pane()
+            if b"Select a review preset" in view:
+                break
+            if re.search(rb"(?m)^\s*\xe2\x94\x83\s+/review\s*$", view) and b"find issues" not in view:
+                tmux("send-keys", "-t", "review:0.0", "Enter")
+                break
+            time.sleep(0.05)
+        see(rb"Select a review preset")
+        tmux("send-keys", "-t", "review:0.0", "Enter")
+        see(rb"Select a base branch")
+        tmux("send-keys", "-t", "review:0.0", "Escape")
+        see(rb"Select a review preset")
+        tmux("send-keys", "-t", "review:0.0", "Down", "Enter")
+        status = rpc("status", sessionID=parent)
+        deadline = time.monotonic() + 20
+        while not status["latest"] or status["latest"]["target"]["type"] != "uncommittedChanges":
+            assert time.monotonic() < deadline, status
+            time.sleep(0.08)
+            status = rpc("status", sessionID=parent)
+        see(rb"Code review finished")
+        tmux("send-keys", "-t", "review:0.0", "-l", "/review Fixture inline review")
+        see(rb"Fixture inline review")
+        tmux("send-keys", "-t", "review:0.0", "Enter")
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            latest = rpc("status", sessionID=parent)["latest"]
+            if latest and latest["user_facing_hint"] == "Fixture inline review":
+                break
+            time.sleep(0.1)
+        else:
+            raise AssertionError("Inline review did not finish")
+    finally:
+        with contextlib.suppress(subprocess.CalledProcessError):
+            (OUTPUT / "tui.log").open("ab").write(pane())
+            tmux("kill-server")
+
+
+with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider) as mock:
+    threading.Thread(target=mock.serve_forever, daemon=True).start()
+    git("init", "-q", "-b", "main")
+    (REPO / "data.txt").write_text("baseline\n")
+    git("add", "data.txt")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Baseline")
+    (REPO / "data.txt").write_text("staged\n")
+    git("add", "data.txt")
+    (REPO / "data.txt").write_text("unstaged\n")
+    (REPO / "untracked.txt").write_text("untracked\n")
+    (REPO / "AGENTS.md").write_text("Fixture project instructions.\n")
+    (REPO / ".env").write_text("REVIEW_PRIVATE_FIXTURE=unused\n")
+    config = {
+        "plugins": [{"package": str(ROOT), "options": {"review_model": "fixture/reviewer"}}],
+        "model": "fixture/parent",
+        "providers": {
+            "fixture": {
+                "name": "Fixture",
+                "env": ["REVIEW_FIXTURE_KEY"],
+                "package": os.environ["REVIEW_ADAPTER"],
+                "settings": {"baseURL": f"http://127.0.0.1:{mock.server_port}/v1"},
+                "models": {
+                    m: {"name": m, "capabilities": {"tools": True}, "limit": {"context": 64000, "output": 8000}}
+                    for m in ["parent", "reviewer"]
+                },
+            },
+        },
+    }
+    config_dir = HOME / "config/opencode"
+    config_dir.mkdir(parents=True)
+    (config_dir / "opencode.json").write_text(json.dumps(config))
+    with socket.socket() as port:
+        port.bind(("127.0.0.1", 0))
+        port_number = port.getsockname()[1]
+    BASE = f"http://127.0.0.1:{port_number}"
+    with (OUTPUT / "server.log").open("w") as log:
+        server = subprocess.Popen(["opencode", "serve", "--hostname", "127.0.0.1", "--port", str(port_number)],
+                                  cwd=REPO, env=ENV, stdout=log, stderr=log)
+        try:
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                try:
+                    call("/api/info")
+                    break
+                except urllib.error.URLError:
+                    if server.poll() is not None:
+                        raise
+                    time.sleep(0.1)
+            else:
+                raise AssertionError("OpenCode Server failed to start")
+            parent = verify_rpc()
+            print("RPC passed", flush=True)
+            verify_cli()
+            print("CLI passed", flush=True)
+            if os.environ.get("REVIEW_TEST_TUI") == "1":
+                verify_tui(parent)
+                print("TUI passed", flush=True)
+        finally:
+            RELEASE.set()
+            server.terminate()
+            try:
+                server.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+            (OUTPUT / "rpc.json").write_text(json.dumps(RPC, indent=2))
+            (OUTPUT / "model.json").write_text(json.dumps(REQUESTS, indent=2))
+            shutil.rmtree(FIXTURE)

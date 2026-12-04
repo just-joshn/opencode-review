@@ -1,0 +1,6 @@
+# Generated files; the package manager owns the lockfile.
+**/dist/
+**/.test-dist/
+**/coverage/
+**/node_modules/
+package-lock.json

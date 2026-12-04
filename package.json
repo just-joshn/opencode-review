@@ -1,0 +1,91 @@
+{
+  "name": "@justjoshn/opencode-review",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Isolated code review for OpenCode V2",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/just-joshn/opencode-review.git"
+  },
+  "homepage": "https://github.com/just-joshn/opencode-review#readme",
+  "bugs": {
+    "url": "https://github.com/just-joshn/opencode-review/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true,
+    "registry": "https://registry.npmjs.org"
+  },
+  "engines": {
+    "node": "26.14.0",
+    "npm": "11.21.3"
+  },
+  "devEngines": {
+    "runtime": {
+      "name": "node",
+      "version": "26.14.0",
+      "onFail": "error"
+    },
+    "packageManager": {
+      "name": "npm",
+      "version": "11.21.3",
+      "onFail": "error"
+    }
+  },
+  "exports": {
+    ".": "./src/server.ts",
+    "./tui": "./src/tui.ts",
+    "./rpc": "./src/rpc.ts"
+  },
+  "bin": {
+    "opencode-review": "./src/cli.mjs"
+  },
+  "files": [
+    "src",
+    "prompts",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "lint": "eslint . --max-warnings 0",
+    "lint:fix": "eslint . --fix --max-warnings 0",
+    "patch:types": "node scripts/prepare-types.mjs",
+    "typecheck": "npm run patch:types && tsc --project tsconfig.json",
+    "clean": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true }); rmSync('.test-dist', { recursive: true, force: true });\"",
+    "build": "npm run clean && npm run patch:types && tsc --project tsconfig.build.json",
+    "test:compile": "node --input-type=module -e \"import { rmSync } from 'node:fs'; rmSync('.test-dist', { recursive: true, force: true });\" && npm run patch:types && tsc --project tsconfig.test.json",
+    "test": "npm run test:compile && node --test --test-forbid-only \".test-dist/test/**/*.test.{js,mjs}\"",
+    "test:coverage": "npm run test:compile && node --test --test-forbid-only --experimental-test-coverage --test-coverage-include-all --test-coverage-include=\".test-dist/src/**/*.{js,mjs}\" --test-coverage-lines=90 --test-coverage-branches=90 --test-coverage-functions=90 \".test-dist/test/**/*.test.{js,mjs}\"",
+    "audit": "npm audit --audit-level=low",
+    "check": "npm run format:check && npm run typecheck && npm run lint && npm run build && npm run test:coverage && npm run audit"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.4.3",
+    "zod": "^4.0.0"
+  },
+  "peerDependencies": {
+    "@opentui/core": ">=0.8.0",
+    "@opentui/solid": ">=0.8.0",
+    "solid-js": "^1.9.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@opencode/theme": "2.4.3",
+    "@opentui/core": "0.9.9",
+    "@opentui/solid": "0.9.9",
+    "@types/node": "26.6.11",
+    "eslint": "10.16.0",
+    "eslint-config-prettier": "10.1.8",
+    "globals": "17.13.0",
+    "prettier": "3.10.2",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.74.0"
+  },
+  "overrides": {
+    "cross-spawn@>=7.0.0 <7.1.0": "7.1.2",
+    "glob@>=9.0.0 <=14.0.5": "14.0.7",
+    "minimatch@>=7.0.0 <=11.0.7": "11.0.10",
+    "tar@<8.0.2": "8.1.2"
+  }
+}

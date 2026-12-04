@@ -207,30 +207,16 @@ await test("review output accepts fenced JSON and preserves the documented text 
   }
 });
 
-await test("slash arguments preserve quoting and reject unavailable input sources", () => {
-  deepEqual(targetFromText("--uncommitted"), { type: "uncommittedChanges" });
-  deepEqual(targetFromText("--base 'release/next'"), {
-    type: "baseBranch",
-    branch: "release/next",
+await test("inline text is always custom instructions, including text that starts with dashes", () => {
+  deepEqual(targetFromText("--uncommitted"), {
+    type: "custom",
+    instructions: "--uncommitted",
   });
-  deepEqual(targetFromText(String.raw`--commit HEAD --title "Fix \"retry\""`), {
-    type: "commit",
-    sha: "HEAD",
-    title: 'Fix "retry"',
+  deepEqual(targetFromText("  --base main --title 'x'  "), {
+    type: "custom",
+    instructions: "--base main --title 'x'",
   });
-  deepEqual(targetFromText(String.raw`--commit HEAD --title Fix\ retry`), {
-    type: "commit",
-    sha: "HEAD",
-    title: "Fix retry",
-  });
-  throws(() => targetFromText('--base "main'), /Unclosed quote or escape/);
-  throws(
-    () => targetFromText("-- -"),
-    /Read stdin with the opencode-review executable/,
-  );
   throws(() => targetFromText(" "), /Review prompt cannot be empty/);
-  throws(() => targetFromText('--base " "'), /branch must not be empty/);
-  throws(() => targetFromText('--commit " "'), /sha must not be empty/);
 });
 
 await test("headless flags leave the selected review target and native model variant intact", () => {

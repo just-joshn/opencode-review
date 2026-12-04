@@ -126,6 +126,7 @@ export const Review = Rpc.define({
   },
   events: {
     pick: { schema: sessionInput },
+    queued: { schema: sessionInput.extend({ message: z.string() }) },
     entered: { schema: started },
     exited: { schema: exited },
     activity: {

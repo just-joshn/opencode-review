@@ -21,6 +21,7 @@ interface RpcEventsOf {
     input: Record<string, unknown>;
   };
   pick: { sessionID: string };
+  queued: { sessionID: string; message: string };
 }
 type Listeners = {
   [Name in Events]: Set<
@@ -42,6 +43,7 @@ export interface Choice {
 export interface SelectCall {
   title: string;
   placeholder: string | undefined;
+  current: unknown;
   entries: { title: string; description: string | undefined }[];
   search: ((query: string) => string[]) | undefined;
 }
@@ -52,6 +54,8 @@ export interface FakeTuiOptions {
   route?: Route;
   sessions?: Record<string, LocationRef>;
   model?: ReturnType<Host["ui"]["model"]["current"]>;
+  status?: Record<string, "idle" | "running">;
+  pending?: Record<string, unknown[]>;
 }
 
 const unscripted = (name: string) => () =>
@@ -66,6 +70,7 @@ export function fakeTuiHost(config: FakeTuiOptions = {}) {
     exited: new Set(),
     activity: new Set(),
     pick: new Set(),
+    queued: new Set(),
   };
   const calls = {
     start: [] as { input: StartInput; options: RpcOptions }[],
@@ -93,7 +98,11 @@ export function fakeTuiHost(config: FakeTuiOptions = {}) {
     selects: [] as Choice[],
     prompts: [] as (string | undefined)[],
     selectCalls: [] as SelectCall[],
-    promptCalls: [] as { title: string; placeholder: string | undefined }[],
+    promptCalls: [] as {
+      title: string;
+      placeholder: string | undefined;
+      value: string | undefined;
+    }[],
   };
   const toasts: { message: string; variant: string | undefined }[] = [];
   const navigations: { type: string; sessionID?: string }[] = [];
@@ -105,7 +114,11 @@ export function fakeTuiHost(config: FakeTuiOptions = {}) {
   const sessionsRemoved: string[] = [];
   const claims: SlotClaim[] = [];
   const removedClaims: SlotClaim[] = [];
-  let layer: Layer | undefined;
+  const layers: Layer[] = [];
+  const state = {
+    status: { ...config.status },
+    pending: { ...config.pending },
+  };
 
   const api: Api = {
     start: (input, options) => {
@@ -166,6 +179,8 @@ export function fakeTuiHost(config: FakeTuiOptions = {}) {
           const location = config.sessions?.[sessionID];
           return location === undefined ? undefined : { location };
         },
+        status: (sessionID) => state.status[sessionID] ?? "idle",
+        pending: { list: (sessionID) => state.pending[sessionID] ?? [] },
       },
       location: {
         default: () => config.defaultLocation ?? { directory: "/default" },
@@ -173,7 +188,7 @@ export function fakeTuiHost(config: FakeTuiOptions = {}) {
     },
     keymap: {
       layer(factory) {
-        layer = factory;
+        layers.push(factory);
       },
     },
     ui: {
@@ -182,6 +197,7 @@ export function fakeTuiHost(config: FakeTuiOptions = {}) {
           dialogs.promptCalls.push({
             title: options.title,
             placeholder: options.placeholder,
+            value: options.value,
           });
           if (dialogs.prompts.length === 0)
             return Promise.reject(new Error("No prompt answer was scripted"));
@@ -191,6 +207,7 @@ export function fakeTuiHost(config: FakeTuiOptions = {}) {
           dialogs.selectCalls.push({
             title: options.title,
             placeholder: options.placeholder,
+            current: options.current,
             entries: options.options.map((entry) => ({
               title: entry.title,
               description: entry.description,
@@ -262,6 +279,10 @@ export function fakeTuiHost(config: FakeTuiOptions = {}) {
       for (const listener of listeners.activity)
         await listener({ ...base, type: "rpc.review.activity", data });
     },
+    async queued(data: RpcEventsOf["queued"]) {
+      for (const listener of listeners.queued)
+        await listener({ ...base, type: "rpc.review.queued", data });
+    },
     async pick(data: RpcEventsOf["pick"]) {
       for (const listener of listeners.pick)
         await listener({ ...base, type: "rpc.review.pick", data });
@@ -284,14 +305,21 @@ export function fakeTuiHost(config: FakeTuiOptions = {}) {
     emit,
     listenerCount: () =>
       Object.values(listeners).reduce((sum, set) => sum + set.size, 0),
+    state,
+    layers: () => layers.map((factory) => factory()),
     layer() {
-      if (!layer) throw new Error("The plugin registered no keymap layer");
-      return layer();
+      const found = layers
+        .map((factory) => factory())
+        .find((entry) => entry.mode === "global");
+      if (!found) throw new Error("The plugin registered no global layer");
+      return found;
     },
     command(id: string) {
-      const found = this.layer().commands?.find((entry) => entry.id === id);
-      if (!found) throw new Error(`No command ${id}`);
-      return found;
+      for (const factory of layers) {
+        const found = factory().commands?.find((entry) => entry.id === id);
+        if (found) return found;
+      }
+      throw new Error(`No command ${id}`);
     },
   };
 }

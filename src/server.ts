@@ -280,9 +280,11 @@ function rejection(action: string) {
   return mcpRejection;
 }
 const json = z.json();
-const steeringError =
-  "Steer messages aren't supported during /review. Press Ctrl+C now…";
-const runningError = "'/review' is unavailable while code review is running.";
+const steerNotice =
+  "Steer messages aren't supported during /review. Press Ctrl+C now to cancel the review.";
+const startedBanner = (hint: string) => `>> Code review started: ${hint} <<`;
+const finishedBanner = "<< Code review finished >>";
+const disabledError = "'/review' is disabled while a task is in progress.";
 const activeKey = (sessionID: string) => `active/${sessionID}`;
 const latestKey = (sessionID: string) => `latest/${sessionID}`;
 const exitKey = (id: string) => `exit/${id}`;
@@ -607,7 +609,7 @@ export async function setup(ctx: Host) {
           id: handoffID(run.turn.id),
           sessionID: run.sessionID,
           text: rendered.context,
-          description: rendered.text,
+          description: `${startedBanner(run.user_facing_hint)}\n\n${finishedBanner}\n\n${rendered.text}`,
           metadata: { source: reviewer, review: persisted },
           delivery: "steer",
           resume: false,
@@ -800,14 +802,30 @@ export async function setup(ctx: Host) {
       event.message = rejection(event.action);
     }
   });
-  await ctx.session.hook("prompt", async (event) => {
-    if (starting.has(event.sessionID)) throw new Error(steeringError);
-    const active = await readActive(event.sessionID);
-    if (active) {
-      watchInBackground(active);
-      throw new Error(steeringError);
+  async function settleReview(sessionID: string) {
+    for (;;) {
+      const queued = chains.get(sessionID);
+      if (queued) {
+        await queued;
+        continue;
+      }
+      const active = await readActive(sessionID);
+      if (!active || lifecycle.signal.aborted) return;
+      await watch(active).catch(() => undefined);
+      if ((await readActive(sessionID))?.turn.id === active.turn.id) return;
     }
+  }
+
+  await ctx.session.hook("prompt", async (event) => {
+    const { sessionID } = event;
+    if (!starting.has(sessionID) && !(await readActive(sessionID))) return;
+    await registration.events.emit("queued", {
+      sessionID,
+      message: steerNotice,
+    });
+    await settleReview(sessionID);
   });
+
   async function waitForReview(
     sessionID: string,
     turnID: string | undefined,
@@ -1090,21 +1108,24 @@ export async function setup(ctx: Host) {
     editor.add({
       name: "review",
       description: "review my current changes and find issues",
-      async execute({ sessionID, prompt, delivery }) {
+      async execute({ sessionID, prompt }) {
+        const parent = await parentInfo(sessionID);
+        const active = await readActive(sessionID);
+        if (active) watchInBackground(active);
+        if (
+          active ||
+          starting.has(sessionID) ||
+          (parent.time.busy ?? 0) > (parent.time.idle ?? 0)
+        )
+          throw new Error(disabledError);
         if (!prompt.text.trim()) {
-          await parentInfo(sessionID);
-          if (
-            starting.has(sessionID) ||
-            (await readActive(sessionID)) !== undefined
-          )
-            throw new Error(runningError);
           await registration.events.emit("pick", { sessionID });
           return;
         }
-        const target = targetFromText(prompt.text);
-        if (delivery === "queue")
-          await ctx.session.wait({ sessionID }, { signal: lifecycle.signal });
-        const run = await start({ sessionID, target });
+        const run = await start({
+          sessionID,
+          target: targetFromText(prompt.text),
+        });
         await watch(run);
       },
     });

@@ -116,31 +116,5 @@ export function cliArguments(args, readStdin) {
 export function targetFromText(text) {
   const instructions = trimReviewText(text);
   if (!instructions) throw new Error("Review prompt cannot be empty");
-  if (!instructions.startsWith("--")) return { type: "custom", instructions };
-  return targetFromArgs(commandWords(instructions), () => {
-    throw new Error("Read stdin with the opencode-review executable");
-  });
-}
-
-/** @param {string} text */
-function commandWords(text) {
-  const words = [];
-  const pattern = /\s*((?:[^\s'"\\]+|'[^']*'|"(?:\\.|[^"\\])*"|\\.)+)/gy;
-  const source = text.trim();
-  while (pattern.lastIndex < source.length) {
-    const token = pattern.exec(source)?.[1];
-    if (token === undefined) throw new Error("Unclosed quote or escape");
-    words.push(
-      token.replace(
-        /'([^']*)'|"((?:\\.|[^"\\])*)"|\\(.)/g,
-        (
-          match,
-          /** @type {string | undefined} */ single,
-          /** @type {string | undefined} */ double,
-          /** @type {string | undefined} */ escaped,
-        ) => single ?? double?.replace(/\\(.)/g, "$1") ?? escaped ?? match,
-      ),
-    );
-  }
-  return words;
+  return { type: "custom", instructions };
 }

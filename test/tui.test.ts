@@ -123,6 +123,11 @@ function composer(fake: TuiFake, sessionID: string) {
   throw new Error("No composer slot");
 }
 
+function uncommitted(fake: TuiFake) {
+  fake.dialogs.selects.push({ pick: "Review uncommitted changes" });
+  return fake.command("opencode-review.start").run();
+}
+
 function app(fake: TuiFake) {
   for (const claim of fake.claims) {
     if (claim.append === "app") return () => claim.render({});
@@ -155,9 +160,14 @@ await test("the plugin contributes the review commands, a status line and a resu
   const start = fake.command("opencode-review.start");
   equal(start.title, "review my current changes and find issues");
   equal(start.palette, true);
-  deepEqual(start.slash, { name: "review" });
+  equal(start.slash, undefined);
   const cancel = fake.command("opencode-review.cancel");
   equal(cancel.bind, "ctrl+c");
+  const interrupt = fake.command("opencode-review.interrupt");
+  equal(interrupt.bind, "escape");
+  const escapeLayer = fake.layers().find((entry) => entry.mode !== "global");
+  equal(escapeLayer?.priority, 100);
+  equal(escapeLayer.mode, undefined);
   equal(
     fake.claims.map((claim) => claim.append).join(),
     "app,session.composer.top,session.panel",
@@ -170,7 +180,7 @@ await test("an inline review shows live progress and finishes with the result", 
   const exit = deferred<Exited>();
   fake.script.start = () => Promise.resolve(run);
   fake.script.wait = () => exit.promise;
-  const finished = fake.command("opencode-review.start").run("--uncommitted");
+  const finished = uncommitted(fake);
   await settle();
   deepEqual(fake.calls.start, [
     {
@@ -197,18 +207,16 @@ await test("an inline review shows live progress and finishes with the result", 
     tool: "read",
     state: "started",
     callID: "call_read",
-    input: {},
+    input: { filePath: "/work/src/a.ts" },
   });
   match(
     await frame(),
-    /Code review started: current changes <<\s+read: started/,
+    /Code review started: current changes <<\s+read: \/work\/src\/a\.ts\s+0s • esc to interrupt/,
   );
   equal((await frame()).includes("grep"), false);
   exit.resolve(report);
   await finished;
-  const done = await frame();
-  match(done, /<< Code review finished >>/);
-  equal(done.includes("started"), false);
+  equal((await frame()).trim(), "");
   deepEqual(at(fake.calls.wait, 0).input, {
     sessionID: "ses_parent",
     turnID: "msg_b",
@@ -221,12 +229,12 @@ await test("a review cannot be started again while one is running", async (t) =>
   const exit = deferred<Exited>();
   fake.script.start = () => Promise.resolve(run);
   fake.script.wait = () => exit.promise;
-  const first = fake.command("opencode-review.start").run("--uncommitted");
+  const first = uncommitted(fake);
   await settle();
-  await fake.command("opencode-review.start").run("--uncommitted");
+  await uncommitted(fake);
   deepEqual(fake.toasts, [
     {
-      message: "'/review' is unavailable while code review is running.",
+      message: "'/review' is disabled while a task is in progress.",
       variant: "error",
     },
   ]);
@@ -264,7 +272,7 @@ await test("the session location comes from the plugin location before the defau
   });
   fake.script.start = () => Promise.resolve(run);
   fake.script.wait = () => Promise.resolve(report);
-  await fake.command("opencode-review.start").run("--uncommitted");
+  await uncommitted(fake);
   deepEqual(fake.sessionsCreated[0], {
     location: { directory: "/plugin" },
     model: undefined,
@@ -278,7 +286,7 @@ await test("a rejected start removes the session it created and reports the erro
   const failing = boot(t, { route: { type: "home" } });
   failing.fake.script.start = () =>
     Promise.reject(new Error("Wait for the turn"));
-  await failing.fake.command("opencode-review.start").run("--uncommitted");
+  await uncommitted(failing.fake);
   deepEqual(failing.fake.sessionsRemoved, ["ses_created"]);
   deepEqual(failing.fake.toasts, [
     { message: "Wait for the turn", variant: "error" },
@@ -289,14 +297,14 @@ await test("a rejected start removes the session it created and reports the erro
   busy.fake.script.start = () => Promise.reject(new Error("Already running"));
   busy.fake.script.status = () =>
     Promise.resolve({ active: run, latest: null });
-  await busy.fake.command("opencode-review.start").run("--uncommitted");
+  await uncommitted(busy.fake);
   deepEqual(busy.fake.sessionsRemoved, []);
 
   const finished = boot(t, { route: { type: "home" } });
   finished.fake.script.start = () => Promise.reject(new Error("Late failure"));
   finished.fake.script.status = () =>
     Promise.resolve({ active: null, latest: report });
-  await finished.fake.command("opencode-review.start").run("--uncommitted");
+  await uncommitted(finished.fake);
   deepEqual(finished.fake.sessionsRemoved, []);
 
   const unreachable = boot(t, { route: { type: "home" } });
@@ -304,7 +312,7 @@ await test("a rejected start removes the session it created and reports the erro
     Promise.reject(new Error("Server down"));
   unreachable.fake.script.status = () =>
     Promise.reject(new Error("Still down"));
-  await unreachable.fake.command("opencode-review.start").run("--uncommitted");
+  await uncommitted(unreachable.fake);
   deepEqual(unreachable.fake.sessionsRemoved, []);
   deepEqual(unreachable.fake.toasts, [
     { message: "Server down", variant: "error" },
@@ -312,17 +320,56 @@ await test("a rejected start removes the session it created and reports the erro
 
   const existing = boot(t);
   existing.fake.script.start = () => Promise.reject(new Error("Not now"));
-  await existing.fake.command("opencode-review.start").run("--uncommitted");
+  await uncommitted(existing.fake);
   deepEqual(existing.fake.sessionsRemoved, []);
   equal(existing.fake.calls.status.length, 0);
 });
 
-await test("a start rejected for a bad flag never reaches the server", async (t) => {
+await test("inline text is always custom instructions, even when it starts with dashes", async (t) => {
   const { fake } = boot(t);
-  await fake.command("opencode-review.start").run("--commit");
-  equal(fake.calls.start.length, 0);
-  equal(fake.toasts.length, 1);
-  equal(at(fake.toasts, 0).variant, "error");
+  fake.script.start = () => Promise.resolve(run);
+  fake.script.wait = () => Promise.resolve(report);
+  await fake.command("opencode-review.start").run("--base main --title x");
+  deepEqual(at(fake.calls.start, 0).input.target, {
+    type: "custom",
+    instructions: "--base main --title x",
+  });
+  equal(fake.dialogs.selectCalls.length, 0);
+  deepEqual(fake.toasts, []);
+});
+
+await test("the review is disabled while the session is busy, queued or already reviewing", async (t) => {
+  const message = "'/review' is disabled while a task is in progress.";
+  const busy = boot(t, { ...inSession, status: { ses_parent: "running" } });
+  await busy.fake.command("opencode-review.start").run();
+  await busy.fake.command("opencode-review.start").run("Check it");
+  const queued = boot(t, { ...inSession, pending: { ses_parent: [{}] } });
+  await queued.fake.command("opencode-review.start").run();
+  for (const { fake } of [busy, queued]) {
+    deepEqual(
+      fake.toasts.map((toast) => toast.message),
+      fake.toasts.map(() => message),
+    );
+    equal(fake.dialogs.selectCalls.length, 0);
+    equal(fake.calls.start.length, 0);
+  }
+  equal(busy.fake.toasts.length, 2);
+  equal(queued.fake.toasts.length, 1);
+  const idle = boot(t, { ...inSession, status: { ses_other: "running" } });
+  idle.fake.script.start = () => Promise.resolve(run);
+  idle.fake.script.wait = () => Promise.resolve(report);
+  await idle.fake.command("opencode-review.start").run("Check it");
+  deepEqual(idle.fake.toasts, []);
+});
+
+await test("a message sent during a review is announced as held until the review ends", async (t) => {
+  const { fake } = boot(t);
+  const notice =
+    "Steer messages aren't supported during /review. Press Ctrl+C now to cancel the review.";
+  await fake.emit.queued({ sessionID: "ses_other", message: notice });
+  deepEqual(fake.toasts, []);
+  await fake.emit.queued({ sessionID: "ses_parent", message: notice });
+  deepEqual(fake.toasts, [{ message: notice, variant: "warning" }]);
 });
 
 await test("a failed wait recovers the real state of the review from the server", async (t) => {
@@ -333,11 +380,11 @@ await test("a failed wait recovers the real state of the review from the server"
     Promise.reject(new Error("Connection lost"));
   finished.fake.script.status = () =>
     Promise.resolve({ active: null, latest: report });
-  await finished.fake.command("opencode-review.start").run("--uncommitted");
+  await uncommitted(finished.fake);
   deepEqual(finished.fake.toasts, [
     { message: "Connection lost", variant: "error" },
   ]);
-  match(await frame(), /Code review finished/);
+  equal((await frame()).trim(), "");
 
   const running = boot(t);
   const progress = await show(t, composer(running.fake, "ses_parent"));
@@ -345,7 +392,7 @@ await test("a failed wait recovers the real state of the review from the server"
   running.fake.script.wait = () => Promise.reject(new Error("Timed out"));
   running.fake.script.status = () =>
     Promise.resolve({ active: run, latest: null });
-  await running.fake.command("opencode-review.start").run("--uncommitted");
+  await uncommitted(running.fake);
   match(await progress(), /Code review started/);
 
   const lost = boot(t);
@@ -354,14 +401,14 @@ await test("a failed wait recovers the real state of the review from the server"
   lost.fake.script.wait = () => Promise.reject(new Error("Gone"));
   lost.fake.script.status = () =>
     Promise.resolve({ active: null, latest: null });
-  await lost.fake.command("opencode-review.start").run("--uncommitted");
+  await uncommitted(lost.fake);
   equal((await empty()).includes("Code review"), false);
 
   const blind = boot(t);
   blind.fake.script.start = () => Promise.resolve(run);
   blind.fake.script.wait = () => Promise.reject(new Error("Dead"));
   blind.fake.script.status = () => Promise.reject(new Error("Dead too"));
-  await blind.fake.command("opencode-review.start").run("--uncommitted");
+  await uncommitted(blind.fake);
   deepEqual(blind.fake.toasts, [{ message: "Dead", variant: "error" }]);
 });
 
@@ -407,10 +454,12 @@ await test("custom instructions are asked for again until the user types somethi
     {
       title: "Custom review instructions",
       placeholder: "Type instructions and press Enter",
+      value: "",
     },
     {
       title: "Custom review instructions",
       placeholder: "Type instructions and press Enter",
+      value: "   ",
     },
   ]);
   deepEqual(at(fake.calls.start, 0).input.target, {
@@ -430,6 +479,10 @@ await test("custom instructions are asked for again until the user types somethi
   deepEqual(at(backed.fake.calls.start, 0).input.target, {
     type: "uncommittedChanges",
   });
+  deepEqual(
+    backed.fake.dialogs.selectCalls.map((call) => call.current),
+    [undefined, "custom"],
+  );
 });
 
 await test("the base branch picker lists local branches and filters them by name", async (t) => {
@@ -490,7 +543,7 @@ await test("a detached HEAD is named in the branch picker and dismissing it retu
   });
 });
 
-await test("the commit picker shows short hashes and searches by hash or title", async (t) => {
+await test("the commit picker shows subjects only and searches by subject and hash", async (t) => {
   const { fake } = boot(t);
   fake.script.start = () => Promise.resolve(run);
   fake.script.wait = () => Promise.resolve(report);
@@ -509,8 +562,8 @@ await test("the commit picker shows short hashes and searches by hash or title",
   const picker = at(fake.dialogs.selectCalls, 1);
   equal(picker.title, "Select a commit to review");
   deepEqual(picker.entries, [
-    { title: "Fix the parser", description: "1234567" },
-    { title: "Add Docs", description: "fedcba0" },
+    { title: "Fix the parser", description: undefined },
+    { title: "Add Docs", description: undefined },
   ]);
   deepEqual(search(picker, "PARSER"), ["Fix the parser"]);
   deepEqual(search(picker, "fedcba09"), ["Add Docs"]);
@@ -530,15 +583,26 @@ await test("the commit picker shows short hashes and searches by hash or title",
   equal(dismissed.fake.dialogs.selectCalls.length, 3);
 });
 
-await test("a failing target lookup is reported instead of opening an empty picker", async (t) => {
+await test("a failing target lookup opens an empty picker instead of ending the flow", async (t) => {
   const { fake } = boot(t);
+  fake.script.start = () => Promise.resolve(run);
+  fake.script.wait = () => Promise.resolve(report);
   fake.script.targets = () => Promise.reject(new Error("Not a Git repository"));
-  fake.dialogs.selects.push({ pick: "Review against a base branch" });
+  fake.dialogs.selects.push(
+    { pick: "Review against a base branch" },
+    {},
+    { pick: "Review a commit" },
+    {},
+    { pick: "Review uncommitted changes" },
+  );
   await fake.command("opencode-review.start").run();
-  deepEqual(fake.toasts, [
-    { message: "Not a Git repository", variant: "error" },
-  ]);
-  equal(fake.dialogs.selectCalls.length, 1);
+  deepEqual(fake.toasts, []);
+  deepEqual(at(fake.dialogs.selectCalls, 1).entries, []);
+  deepEqual(at(fake.dialogs.selectCalls, 3).entries, []);
+  equal(fake.dialogs.selectCalls.length, 5);
+  deepEqual(at(fake.calls.start, 0).input.target, {
+    type: "uncommittedChanges",
+  });
 });
 
 await test("the server asking for a picker opens it in the matching session", async (t) => {
@@ -592,7 +656,7 @@ await test("the status line restores a review that is already running or finishe
     Promise.resolve({ active: null, latest: report });
   const finished = await show(t, composer(done.fake, "ses_parent"));
   await settle();
-  match(await finished(), /Code review finished/);
+  equal((await finished()).trim(), "");
 
   const none = boot(t);
   const quiet = await show(t, composer(none.fake, "ses_parent"));
@@ -619,21 +683,20 @@ await test("review events update the status line and keep newer reports", async 
   await fake.emit.activity({
     sessionID: "ses_parent",
     turnID: "msg_b",
-    tool: "read",
+    tool: "shell",
     state: "completed",
-    callID: "call_read",
-    input: {},
+    callID: "call_shell",
+    input: { command: "git   diff\n--stat" },
   });
-  match(await frame(), /read: completed/);
+  match(await frame(), /shell: git diff --stat/);
   await fake.emit.exited(report);
   const done = await frame();
-  match(done, /Code review finished/);
-  equal(done.includes("read: completed"), false);
+  equal(done.trim(), "");
   await fake.emit.entered({
     ...run,
     turn: { id: "msg_a", status: "inProgress" },
   });
-  match(await frame(), /Code review finished/);
+  equal((await frame()).trim(), "");
   await fake.emit.exited({
     ...report,
     turn: { id: "msg_a", status: "failed" },
@@ -697,7 +760,7 @@ await test("Ctrl+C interrupts only the running review of the current session", a
   equal(enabled(cancel), false);
   await cancel.run();
   equal(fake.calls.cancel.length, 0);
-  const started = fake.command("opencode-review.start").run("--uncommitted");
+  const started = uncommitted(fake);
   await settle();
   const live = fake.command("opencode-review.cancel");
   equal(enabled(live), true);
@@ -718,9 +781,34 @@ await test("Ctrl+C interrupts only the running review of the current session", a
   await started;
 });
 
+await test("Esc interrupts the running review of the current session like Ctrl+C", async (t) => {
+  const { fake } = boot(t);
+  const exit = deferred<Exited>();
+  fake.script.start = () => Promise.resolve(run);
+  fake.script.wait = () => exit.promise;
+  const interrupt = fake.command("opencode-review.interrupt");
+  equal(enabled(interrupt), false);
+  const started = uncommitted(fake);
+  await settle();
+  equal(enabled(fake.command("opencode-review.interrupt")), true);
+  await fake.command("opencode-review.interrupt").run();
+  deepEqual(fake.calls.cancel, [
+    {
+      input: { sessionID: "ses_parent", delegateSessionID: "ses_child" },
+      options: { location: { directory: "/work" } },
+    },
+  ]);
+  fake.setRoute({ type: "session", sessionID: "ses_other" });
+  equal(enabled(fake.command("opencode-review.interrupt")), false);
+  exit.resolve({ ...report, turn: { id: "msg_b", status: "interrupted" } });
+  await started;
+  fake.setRoute({ type: "session", sessionID: "ses_parent" });
+  equal(enabled(fake.command("opencode-review.interrupt")), false);
+});
+
 await test("stopping the plugin removes its listeners and slots", (t) => {
   const { fake, cleanup } = boot(t);
-  equal(fake.listenerCount(), 4);
+  equal(fake.listenerCount(), 5);
   cleanup();
   equal(fake.listenerCount(), 0);
   equal(fake.removedClaims.length, 3);

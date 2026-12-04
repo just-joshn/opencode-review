@@ -316,7 +316,10 @@ await test("a started review runs in an archived child session and stores its re
   equal(handoff.sessionID, "ses_parent");
   equal(handoff.delivery, "steer");
   equal(handoff.resume, false);
-  equal(handoff.description, report.text);
+  equal(
+    handoff.description,
+    `>> Code review started: Check output <<\n\n<< Code review finished >>\n\n${report.text}`,
+  );
   deepEqual(handoff.metadata, { source: reviewer, review: report });
   match(handoff.text, /Fixture review finding\./);
   equal(fake.emitted.at(-1)?.name, "exited");
@@ -626,10 +629,7 @@ await test("while a review is starting, other starts queue behind it and replace
     open = resolve;
   });
   const first = rpc.start({ sessionID: "ses_parent", target: custom });
-  await rejects(
-    fake.hooks.prompt("ses_parent"),
-    /Steer messages aren't supported/,
-  );
+  const held = fake.hooks.prompt("ses_parent");
   const second = rpc.start({ sessionID: "ses_parent", target: custom });
   await failure(
     rpc.cancel({ sessionID: "ses_parent" }),
@@ -647,7 +647,7 @@ await test("while a review is starting, other starts queue behind it and replace
       prompt: { text: "" },
       delivery: "steer",
     }),
-    /unavailable while code review is running/,
+    /^Error: '\/review' is disabled while a task is in progress\.$/,
   );
   open();
   const run = await first;
@@ -660,20 +660,51 @@ await test("while a review is starting, other starts queue behind it and replace
   );
   fake.finish(replacement.delegateSessionID, "succeeded", reply);
   await rpc.wait({ sessionID: "ses_parent", turnID: replacement.turn.id });
+  await held;
 });
 
-await test("steering a session during a review is refused until the review ends", async (t) => {
+await test("a prompt sent during a review waits for the review to end and warns about steering", async (t) => {
   const { fake, rpc } = await boot(t);
   await fake.hooks.prompt("ses_parent");
   const run = await rpc.start({ sessionID: "ses_parent", target: custom });
-  await rejects(
-    fake.hooks.prompt("ses_parent"),
-    /Steer messages aren't supported during \/review\. Press Ctrl\+C/,
-  );
+  let delivered = false;
+  const prompt = fake.hooks.prompt("ses_parent").then(() => {
+    delivered = true;
+  });
   await fake.hooks.prompt("ses_other");
+  await until(
+    () => fake.emitted.some((event) => event.name === "queued"),
+    "the held-prompt notice",
+  );
+  deepEqual(fake.emitted.find((event) => event.name === "queued")?.data, {
+    sessionID: "ses_parent",
+    message:
+      "Steer messages aren't supported during /review. Press Ctrl+C now to cancel the review.",
+  });
+  for (let tick = 0; tick < 10; tick += 1)
+    await new Promise((resolve) => setImmediate(resolve));
+  equal(delivered, false);
   fake.finish(run.delegateSessionID, "succeeded", reply);
-  await rpc.wait({ sessionID: "ses_parent", turnID: run.turn.id });
+  await prompt;
+  equal(delivered, true);
+  equal(fake.synthetics.length, 1);
+  equal(fake.storage.has("active/ses_parent"), false);
   await fake.hooks.prompt("ses_parent");
+});
+
+await test("a prompt sent while a review is starting is released after the replacement ends", async (t) => {
+  const { fake, rpc } = await boot(t);
+  let open: () => void = () => undefined;
+  fake.control.gate = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  const starting = rpc.start({ sessionID: "ses_parent", target: custom });
+  const prompt = fake.hooks.prompt("ses_parent");
+  open();
+  const run = await starting;
+  fake.finish(run.delegateSessionID, "succeeded", reply);
+  await prompt;
+  equal(fake.storage.has("active/ses_parent"), false);
 });
 
 await test("cancel interrupts the reviewer and reports an interrupted review", async (t) => {
@@ -1318,7 +1349,7 @@ await test("/review without instructions asks the TUI to pick a target", async (
       prompt: { text: "" },
       delivery: "steer",
     }),
-    /unavailable while code review is running/,
+    /is disabled while a task is in progress/,
   );
   fake.finish(run.delegateSessionID, "succeeded", reply);
   await rpc.wait({ sessionID: "ses_parent", turnID: run.turn.id });
@@ -1342,34 +1373,51 @@ await test("/review with instructions runs the review and waits for it to finish
     delivery: "steer",
   });
   await until(() => fake.prompts.length === 1, "the review prompt");
-  equal(fake.created[0]?.title, "Code review: changes against 'main'");
-  equal(fake.control.waitCalls.includes("ses_parent"), false);
+  equal(fake.created[0]?.title, "Code review: --base main");
+  equal(fake.prompts[0]?.text, "--base main");
   fake.finish("ses_child_1", "succeeded", reply);
   await finished;
   equal(fake.storage.has("active/ses_parent"), false);
   equal(fake.synthetics.length, 1);
+});
 
-  fake.find("ses_parent").settled = true;
-  const queued = command.execute({
-    sessionID: "ses_parent",
-    prompt: { text: "Focus on error handling" },
-    delivery: "queue",
-  });
-  await until(() => fake.prompts.length === 2, "the queued review prompt");
-  deepEqual(
-    fake.control.waitCalls.filter((id) => id === "ses_parent"),
-    ["ses_parent"],
-  );
-  equal(fake.prompts[1]?.text, "Focus on error handling");
-  fake.finish("ses_child_2", "succeeded", reply);
-  await queued;
+await test("the review command is disabled while the session is busy or reviewing", async (t) => {
+  const { fake, rpc } = await boot(t);
+  const command = fake.commands.get("review");
+  ok(command);
+  const disabled =
+    /^Error: '\/review' is disabled while a task is in progress\.$/;
+  fake.addSession({ id: "ses_busy", busy: 20, idle: 10 });
+  for (const text of ["", "Check it"]) {
+    for (const delivery of ["steer", "queue"] as const) {
+      await rejects(
+        command.execute({ sessionID: "ses_busy", prompt: { text }, delivery }),
+        disabled,
+      );
+    }
+  }
+  equal(fake.created.length, 0);
+  const run = await rpc.start({ sessionID: "ses_parent", target: custom });
   await rejects(
     command.execute({
       sessionID: "ses_parent",
-      prompt: { text: "--base" },
+      prompt: { text: "" },
       delivery: "steer",
     }),
+    disabled,
   );
+  equal(
+    fake.emitted.some((event) => event.name === "pick"),
+    false,
+  );
+  fake.finish(run.delegateSessionID, "succeeded", reply);
+  await rpc.wait({ sessionID: "ses_parent", turnID: run.turn.id });
+  await command.execute({
+    sessionID: "ses_parent",
+    prompt: { text: "" },
+    delivery: "steer",
+  });
+  equal(fake.emitted.at(-1)?.name, "pick");
 });
 
 await test("stopping the plugin leaves a running review recoverable and silent", async (t) => {

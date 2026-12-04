@@ -23,6 +23,7 @@ const presets = [
   { title: "Custom review instructions", value: "custom" },
 ] as const;
 
+const disabledError = "'/review' is disabled while a task is in progress.";
 const startedText = (run: Pick<Started, "user_facing_hint">) =>
   `>> Code review started: ${run.user_facing_hint} <<`;
 const finishedText = "<< Code review finished >>";
@@ -35,16 +36,45 @@ const showError = (toast: Toast, error: unknown) => {
 async function chooseCustom(
   dialog: Pick<Dialog, "prompt">,
 ): Promise<ReviewTarget | undefined> {
+  let typed = "";
   for (;;) {
     const input = await dialog.prompt({
       title: "Custom review instructions",
       placeholder: "Type instructions and press Enter",
+      value: typed,
     });
     if (input === undefined) return;
+    typed = input;
     const instructions = trimReviewText(input);
     if (instructions !== "") return { type: "custom", instructions };
   }
 }
+
+const detail = (input: Record<string, unknown>) => {
+  for (const key of [
+    "command",
+    "filePath",
+    "path",
+    "pattern",
+    "url",
+    "query",
+  ]) {
+    const value = input[key];
+    if (typeof value === "string" && value !== "")
+      return value.replace(/\s+/g, " ").trim();
+  }
+  return undefined;
+};
+const activityText = (tool: string, input: Record<string, unknown>) => {
+  const target = detail(input);
+  return target === undefined ? tool : `${tool}: ${target}`;
+};
+const elapsedText = (seconds: number) => {
+  const minutes = Math.floor(seconds / 60);
+  return minutes > 0
+    ? `${String(minutes)}m ${String(seconds % 60)}s`
+    : `${String(seconds)}s`;
+};
 
 type Ui = Context["ui"];
 
@@ -72,6 +102,10 @@ export interface Host {
       readonly get: (
         sessionID: string,
       ) => { readonly location: LocationRef } | undefined;
+      readonly status: (sessionID: string) => "idle" | "running";
+      readonly pending: {
+        readonly list: (sessionID: string) => readonly unknown[];
+      };
     };
     readonly location: { readonly default: () => LocationRef };
   };
@@ -98,6 +132,12 @@ export function setup(ctx: Host) {
   const [activity, setActivity] = createSignal<
     Record<string, string | undefined>
   >({});
+  const [clock, setClock] = createSignal(Date.now());
+  const startedAt = new Map<string, number>();
+  const ticker = setInterval(() => {
+    setClock(Date.now());
+  }, 1000);
+  ticker.unref();
   const [pick, setPick] = createSignal<string>();
   const currentSession = () => {
     const route = ui.router.current();
@@ -115,11 +155,13 @@ export function setup(ctx: Host) {
   const onEntered = (run: Started) => {
     const latest = reports()[run.sessionID];
     if (latest && latest.turn.id >= run.turn.id) return;
+    if (!startedAt.has(run.turn.id)) startedAt.set(run.turn.id, Date.now());
     setActive((runs) => ({ ...runs, [run.sessionID]: run }));
   };
   const onExited = (report: Exited) => {
     const running = active()[report.sessionID];
     if (running?.turn.id === report.turn.id) {
+      startedAt.delete(report.turn.id);
       setActive((runs) => ({ ...runs, [report.sessionID]: undefined }));
       setActivity((state) => ({ ...state, [report.sessionID]: undefined }));
     }
@@ -137,33 +179,45 @@ export function setup(ctx: Host) {
     if (active()[data.sessionID]?.turn.id !== data.turnID) return;
     setActivity((state) => ({
       ...state,
-      [data.sessionID]: `${data.tool}: ${data.state}`,
+      [data.sessionID]: activityText(data.tool, data.input),
     }));
+  });
+  const stopQueued = api.events.on("queued", ({ data }) => {
+    if (data.sessionID !== currentSession()) return;
+    ui.toast.show({ message: data.message, variant: "warning" });
   });
   const stopPick = api.events.on("pick", ({ data }) => {
     setPick(data.sessionID);
   });
 
+  const noTargets = {
+    currentBranch: null,
+    branches: [] as string[],
+    commits: [] as { sha: string; title: string }[],
+  };
+
   async function chooseTarget(
     sessionID: string | undefined,
   ): Promise<ReviewTarget | undefined> {
     const options = locationFor(sessionID);
+    let last: (typeof presets)[number]["value"] | undefined;
     for (;;) {
       const preset = await ui.dialog.select({
         title: "Select a review preset",
         options: presets,
+        ...(last === undefined ? {} : { current: last }),
       });
       if (!preset) return;
+      last = preset;
       if (preset === "uncommittedChanges") return { type: preset };
       if (preset === "custom") {
         const target = await chooseCustom(ui.dialog);
         if (target) return target;
       }
       if (preset === "baseBranch") {
-        const { currentBranch, branches } = await api.targets(
-          { sessionID, kind: "branch" },
-          options,
-        );
+        const { currentBranch, branches } = await api
+          .targets({ sessionID, kind: "branch" }, options)
+          .catch(() => noTargets);
         const branch = await ui.dialog.select({
           title: `Select a base branch · Current branch: ${currentBranch ?? "(detached HEAD)"}`,
           placeholder: "Type to search branches",
@@ -176,21 +230,16 @@ export function setup(ctx: Host) {
         if (branch !== undefined) return { type: preset, branch };
       }
       if (preset === "commit") {
-        const { commits } = await api.targets(
-          { sessionID, kind: "commit" },
-          options,
-        );
+        const { commits } = await api
+          .targets({ sessionID, kind: "commit" }, options)
+          .catch(() => noTargets);
         const commit = await ui.dialog.select({
           title: "Select a commit to review",
           placeholder: "Type to search commits",
-          options: commits.map((value) => ({
-            title: value.title,
-            description: value.sha.slice(0, 7),
-            value,
-          })),
+          options: commits.map((value) => ({ title: value.title, value })),
           search: (query, entries) =>
             entries.filter((entry) =>
-              `${entry.value.sha} ${entry.value.title}`
+              `${entry.value.title} ${entry.value.sha}`
                 .toLowerCase()
                 .includes(query.toLowerCase()),
             ),
@@ -202,8 +251,13 @@ export function setup(ctx: Host) {
 
   async function runReview(instructions?: string) {
     let sessionID = currentSession();
-    if (sessionID !== undefined && active()[sessionID])
-      throw new Error("'/review' is unavailable while code review is running.");
+    if (
+      sessionID !== undefined &&
+      (active()[sessionID] !== undefined ||
+        ctx.data.session.status(sessionID) === "running" ||
+        ctx.data.session.pending.list(sessionID).length > 0)
+    )
+      throw new Error(disabledError);
     const selection = ui.model.current();
     const model = selection
       ? {
@@ -257,6 +311,36 @@ export function setup(ctx: Host) {
     }
   }
 
+  async function cancelReview() {
+    const sessionID = currentSession();
+    const run = sessionID !== undefined ? active()[sessionID] : undefined;
+    if (!run) return;
+    await api
+      .cancel(
+        {
+          sessionID: run.sessionID,
+          delegateSessionID: run.delegateSessionID,
+        },
+        locationFor(run.sessionID),
+      )
+      .catch((error: unknown) => {
+        showError(ui.toast, error);
+      });
+  }
+  const reviewing = () => active()[currentSession() ?? ""] !== undefined;
+
+  ctx.keymap.layer(() => ({
+    priority: 100,
+    commands: [
+      {
+        id: "opencode-review.interrupt",
+        title: "Interrupt code review",
+        bind: "escape",
+        enabled: reviewing,
+        run: cancelReview,
+      },
+    ],
+  }));
   ctx.keymap.layer(() => ({
     mode: "global",
     priority: 100,
@@ -265,7 +349,6 @@ export function setup(ctx: Host) {
         id: "opencode-review.start",
         title: reviewDescription,
         palette: true,
-        slash: { name: "review" },
         run: (input) =>
           runReview(input).catch((error: unknown) => {
             showError(ui.toast, error);
@@ -296,23 +379,8 @@ export function setup(ctx: Host) {
         title: "Interrupt code review",
         palette: true,
         bind: "ctrl+c",
-        enabled: () => !!active()[currentSession() ?? ""],
-        async run() {
-          const sessionID = currentSession();
-          const run = sessionID !== undefined ? active()[sessionID] : undefined;
-          if (!run) return;
-          await api
-            .cancel(
-              {
-                sessionID: run.sessionID,
-                delegateSessionID: run.delegateSessionID,
-              },
-              locationFor(run.sessionID),
-            )
-            .catch((error: unknown) => {
-              showError(ui.toast, error);
-            });
-        },
+        enabled: reviewing,
+        run: cancelReview,
       },
     ],
   }));
@@ -350,16 +418,22 @@ export function setup(ctx: Host) {
         get when() {
           return active()[props.sessionID];
         },
-        get fallback() {
-          return reports()[props.sessionID] === undefined
-            ? null
-            : jsx("text", { children: finishedText });
-        },
         children: (run: () => Started) =>
-          jsx("text", {
+          jsx("box", {
+            flexDirection: "column",
             get children() {
               const current = activity()[props.sessionID];
-              return `${startedText(run())}${current !== undefined ? `  ${current}` : ""}`;
+              const begun = startedAt.get(run().turn.id) ?? clock();
+              const seconds = Math.max(0, Math.floor((clock() - begun) / 1000));
+              return [
+                jsx("text", { children: startedText(run()) }),
+                ...(current === undefined
+                  ? []
+                  : [jsx("text", { children: current })]),
+                jsx("text", {
+                  children: `${elapsedText(seconds)} • esc to interrupt`,
+                }),
+              ];
             },
           }),
       });
@@ -395,6 +469,8 @@ export function setup(ctx: Host) {
     stopEntered();
     stopExited();
     stopActivity();
+    stopQueued();
+    clearInterval(ticker);
     stopPick();
     stopPicker();
     stopStatus();

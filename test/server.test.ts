@@ -1,0 +1,1222 @@
+import {
+  deepEqual,
+  equal,
+  match,
+  notEqual,
+  ok,
+  rejects,
+} from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { mock, test } from "node:test";
+import { setup } from "../src/server.js";
+import { fakeServerHost, RpcFailure, type FakeOptions } from "./server_host.js";
+
+const reviewer = "opencode-review";
+const finding = {
+  title: "[P1] Keep the input",
+  body: "Fixture review detail.",
+  confidence_score: 0.75,
+  priority: 1,
+  code_location: {
+    absolute_file_path: "/repo/data.txt",
+    line_range: { start: 1, end: 3 },
+  },
+};
+const output = {
+  findings: [finding],
+  overall_correctness: "patch is incorrect",
+  overall_explanation: "Fixture review finding.",
+  overall_confidence_score: 0.75,
+};
+const reply = `\`\`\`json\n${JSON.stringify(output)}\n\`\`\``;
+const custom = { type: "custom", instructions: " Check output " } as const;
+const model = { providerID: "openai", id: "gpt", variant: "high" };
+
+function repository() {
+  const directory = realpathSync(
+    mkdtempSync(join(tmpdir(), "opencode-review-server-")),
+  );
+  const git = (...args: string[]) =>
+    execFileSync("git", ["-C", directory, ...args], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_AUTHOR_NAME: "Fixture",
+        GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+        GIT_COMMITTER_NAME: "Fixture",
+        GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+      },
+    }).trim();
+  git("init", "-q", "-b", "main");
+  writeFileSync(join(directory, "data.txt"), "one\n");
+  git("add", "data.txt");
+  git("commit", "-qm", "Baseline");
+  return { directory, git };
+}
+
+async function until(done: () => boolean, what: string) {
+  const deadline = Date.now() + 2_000;
+  while (!done()) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+async function boot(
+  t: { after: (callback: () => void) => void },
+  config: Partial<FakeOptions> = {},
+  prepare?: (fake: ReturnType<typeof fakeServerHost>) => void,
+) {
+  const repo = repository();
+  const fake = fakeServerHost({
+    directory: repo.directory,
+    existingAgents: new Map([
+      [
+        "build",
+        {
+          permissions: [
+            { action: "fixture_lookup", resource: "*", effect: "allow" },
+          ],
+        },
+      ],
+    ]),
+    ...config,
+  });
+  fake.addSession({
+    id: "ses_parent",
+    agent: "build",
+    model,
+    permissions: [{ action: "read", resource: "*.md", effect: "deny" }],
+  });
+  prepare?.(fake);
+  const cleanup = await setup(fake.host);
+  t.after(() => {
+    cleanup();
+    rmSync(repo.directory, { recursive: true, force: true });
+  });
+  return { ...repo, fake, rpc: fake.rpc(), cleanup };
+}
+
+function failure(promise: Promise<unknown>, message: RegExp) {
+  return rejects(promise, (error: unknown) => {
+    ok(error instanceof RpcFailure, String(error));
+    equal(error.type, "invalid_request");
+    match(error.message, message);
+    return true;
+  });
+}
+
+await test("setup rejects model and tool options that cannot work", async () => {
+  const repo = repository();
+  try {
+    for (const [options, message] of [
+      [{ review_model: "reviewer" }, /review_model must use/],
+      [{ review_model: 5 }, /review_model must use/],
+      [{ review_tools: ["lookup"] }, /review_tools must be an array/],
+      [{ review_tools: ["bash_run"] }, /review_tools must be an array/],
+      [{ review_tools: ["shell-exec"] }, /review_tools must be an array/],
+      [{ review_tools: "fixture_lookup" }, /review_tools must be an array/],
+    ] as const) {
+      await rejects(
+        setup(fakeServerHost({ directory: repo.directory, options }).host),
+        message,
+      );
+    }
+    const accepted = fakeServerHost({
+      directory: repo.directory,
+      options: {
+        review_model: "fixture/reviewer#high",
+        review_tools: ["fixture_lookup"],
+      },
+    });
+    const stop = await setup(accepted.host);
+    stop();
+  } finally {
+    rmSync(repo.directory, { recursive: true, force: true });
+  }
+});
+
+await test("the hidden reviewer agent denies everything except read-only tools", async (t) => {
+  const { fake } = await boot(t);
+  const agent = fake.agents.get(reviewer);
+  ok(agent);
+  equal(agent.hidden, true);
+  equal(agent.mode, "subagent");
+  equal(agent.description, "Review changes and report actionable findings");
+  match(agent.system ?? "", /review/i);
+  deepEqual(agent.permissions.slice(0, 5), [
+    { action: "*", resource: "*", effect: "deny" },
+    { action: "read", resource: "*", effect: "allow" },
+    { action: "glob", resource: "*", effect: "allow" },
+    { action: "grep", resource: "*", effect: "allow" },
+    { action: "review_git", resource: "*", effect: "allow" },
+  ]);
+  deepEqual(agent.permissions.slice(5), [
+    { action: "bash", resource: "*", effect: "ask" },
+  ]);
+});
+
+await test("the reviewer sees only read tools and other agents never see review_git", async (t) => {
+  const { fake } = await boot(t, {
+    options: { review_tools: ["fixture_lookup"] },
+  });
+  const available = [
+    "read",
+    "glob",
+    "grep",
+    "review_git",
+    "bash",
+    "edit",
+    "fixture_lookup",
+    "other_tool",
+  ];
+  deepEqual(fake.hooks.context(reviewer, available), [
+    "read",
+    "glob",
+    "grep",
+    "review_git",
+    "fixture_lookup",
+  ]);
+  deepEqual(fake.hooks.context("build", available), [
+    "read",
+    "glob",
+    "grep",
+    "bash",
+    "edit",
+    "fixture_lookup",
+    "other_tool",
+  ]);
+});
+
+await test("review permissions refuse approval prompts and unlisted actions", async (t) => {
+  const { fake, rpc } = await boot(t);
+  const run = await rpc.start({ sessionID: "ses_parent", target: custom });
+  const asks = (sessionID: string, agent: string | undefined, action: string) =>
+    fake.hooks.permission({
+      sessionID,
+      ...(agent === undefined ? {} : { agent }),
+      action,
+      effect: "ask",
+    });
+  const refusal = "Code review cannot request approval or use this action.";
+  deepEqual(asks("ses_other", reviewer, "read"), {
+    effect: "deny",
+    message: refusal,
+  });
+  deepEqual(
+    fake.hooks.permission({
+      sessionID: "ses_other",
+      agent: reviewer,
+      action: "read",
+      effect: "allow",
+    }),
+    { effect: "allow", message: undefined },
+  );
+  deepEqual(
+    fake.hooks.permission({
+      sessionID: "ses_other",
+      agent: reviewer,
+      action: "bash",
+      effect: "allow",
+    }),
+    { effect: "deny", message: refusal },
+  );
+  deepEqual(
+    fake.hooks.permission({
+      sessionID: "ses_other",
+      agent: reviewer,
+      action: "external_directory",
+      effect: "allow",
+    }),
+    { effect: "allow", message: undefined },
+  );
+  equal(
+    fake.hooks.permission({
+      sessionID: run.delegateSessionID,
+      action: "edit",
+      effect: "allow",
+    }).effect,
+    "deny",
+  );
+  deepEqual(asks("ses_parent", "build", "bash"), {
+    effect: "ask",
+    message: undefined,
+  });
+  fake.finish(run.delegateSessionID, "succeeded", reply);
+  await rpc.wait({ sessionID: "ses_parent", turnID: run.turn.id });
+  equal(
+    fake.hooks.permission({
+      sessionID: run.delegateSessionID,
+      action: "edit",
+      effect: "allow",
+    }).effect,
+    "allow",
+  );
+});
+
+await test("review_git inspects the repository only for the reviewer", async (t) => {
+  const { fake, directory } = await boot(t);
+  writeFileSync(join(directory, "data.txt"), "two\n");
+  const tool = fake.tools.get("review_git");
+  ok(tool);
+  fake.addSession({
+    id: "ses_review",
+    metadata: { source: reviewer },
+  });
+  fake.addSession({ id: "ses_plain" });
+  const call = (agent: string, sessionID: string, input: unknown) =>
+    tool.execute(input, {
+      agent,
+      sessionID,
+      messageID: "msg_tool",
+      id: "call_tool",
+      signal: new AbortController().signal,
+    });
+  const result = await call(reviewer, "ses_review", { args: ["status"] });
+  match(result.content, /M data\.txt/);
+  deepEqual(fake.assertions, [
+    {
+      sessionID: "ses_review",
+      agent: reviewer,
+      source: { type: "tool", messageID: "msg_tool", id: "call_tool" },
+      action: "review_git",
+      resources: ["status"],
+      save: [],
+    },
+  ]);
+  await rejects(
+    call("build", "ses_review", { args: ["status"] }),
+    /only available during \/review/,
+  );
+  await rejects(
+    call(reviewer, "ses_plain", { args: ["status"] }),
+    /only available during \/review/,
+  );
+  await rejects(call(reviewer, "ses_review", { args: [] }));
+  await rejects(
+    call(reviewer, "ses_review", { args: ["push"] }),
+    /Unsupported review Git command/,
+  );
+  fake.control.failAssert = new Error("Permission denied");
+  await rejects(
+    call(reviewer, "ses_review", { args: ["status"] }),
+    /Permission denied/,
+  );
+});
+
+await test("a started review runs in an archived child session and stores its report", async (t) => {
+  const { fake, rpc } = await boot(t);
+  fake.find("ses_parent").instructions.set("project", "Use tabs.");
+  const run = await rpc.start({ sessionID: "ses_parent", target: custom });
+  equal(run.sessionID, "ses_parent");
+  equal(run.reviewThreadId, "ses_parent");
+  equal(run.delegateSessionID, "ses_child_1");
+  equal(run.turn.status, "inProgress");
+  deepEqual(run.target, { type: "custom", instructions: "Check output" });
+  equal(run.user_facing_hint, "Check output");
+  equal(run.directory, fake.host.location.directory);
+  deepEqual(fake.created, [
+    {
+      title: "Code review: Check output",
+      location: { directory: fake.host.location.directory },
+      agent: reviewer,
+      model,
+      permissions: [
+        { action: "fixture_lookup", resource: "*", effect: "allow" },
+        { action: "read", resource: "*.md", effect: "deny" },
+      ],
+      metadata: { source: reviewer, reviewParentID: "ses_parent" },
+    },
+  ]);
+  const child = fake.find("ses_child_1");
+  equal(child.archived, true);
+  deepEqual([...child.instructions], [["project", "Use tabs."]]);
+  deepEqual(fake.prompts, [
+    { sessionID: "ses_child_1", id: run.turn.id, text: "Check output" },
+  ]);
+  deepEqual(fake.emitted, [{ name: "entered", data: run }]);
+  deepEqual(fake.storage.get("active/ses_parent"), run);
+  const pending = await rpc.status({ sessionID: "ses_parent" });
+  deepEqual(pending, { active: run, latest: null });
+
+  fake.finish("ses_child_1", "succeeded", reply);
+  const report = await rpc.wait({
+    sessionID: "ses_parent",
+    turnID: run.turn.id,
+  });
+  equal(report.turn.status, "completed");
+  deepEqual(report.review_output, output);
+  match(report.text, /^Fixture review finding\./);
+  match(report.text, /- \[P1\] Keep the input — \/repo\/data\.txt:1-3/);
+  match(report.text, / {2}Fixture review detail\./);
+  equal(report.review, report.text);
+  equal(report.delegateSessionID, "ses_child_1");
+
+  equal(fake.storage.has("active/ses_parent"), false);
+  deepEqual(fake.storage.get("latest/ses_parent"), report);
+  deepEqual(fake.storage.get(`exit/${run.turn.id}`), report);
+  deepEqual(fake.storage.get("exit/ses_child_1"), report);
+  equal(fake.synthetics.length, 1);
+  const [handoff] = fake.synthetics;
+  ok(handoff);
+  equal(handoff.sessionID, "ses_parent");
+  equal(handoff.delivery, "steer");
+  equal(handoff.resume, false);
+  equal(handoff.description, report.text);
+  deepEqual(handoff.metadata, { source: reviewer, review: report });
+  match(handoff.text, /Fixture review finding\./);
+  equal(fake.emitted.at(-1)?.name, "exited");
+  deepEqual(fake.emitted.at(-1)?.data, report);
+  deepEqual(await rpc.status({ sessionID: "ses_parent" }), {
+    active: null,
+    latest: report,
+  });
+  deepEqual(
+    await rpc.wait({ sessionID: "ses_parent", reviewThreadId: "ses_child_1" }),
+    report,
+  );
+  deepEqual(await rpc.wait({ sessionID: "ses_parent" }), report);
+  await rejects(
+    rpc.wait({ sessionID: "ses_parent", turnID: "msg_unknown" }),
+    /Review not found/,
+  );
+});
+
+await test("each review target becomes the matching reviewer prompt and title", async (t) => {
+  const { fake, rpc, git } = await boot(t);
+  git("checkout", "-q", "-b", "topic");
+  writeFileSync(join(fake.host.location.directory, "data.txt"), "two\n");
+  git("commit", "-qam", "Topic change");
+  const base = git("rev-parse", "main");
+  const head = git("rev-parse", "HEAD");
+  const finishNext = async (
+    target: Parameters<typeof rpc.start>[0]["target"],
+  ) => {
+    const run = await rpc.start({ sessionID: "ses_parent", target });
+    fake.finish(run.delegateSessionID, "succeeded", reply);
+    await rpc.wait({ sessionID: "ses_parent", turnID: run.turn.id });
+    return run;
+  };
+  const branch = await finishNext({ type: "baseBranch", branch: " main " });
+  equal(branch.user_facing_hint, "changes against 'main'");
+  match(fake.prompts.at(-1)?.text ?? "", new RegExp(base));
+  const missing = await finishNext({ type: "baseBranch", branch: "nowhere" });
+  equal(missing.user_facing_hint, "changes against 'nowhere'");
+  match(fake.prompts.at(-1)?.text ?? "", /nowhere/);
+  equal((fake.prompts.at(-1)?.text ?? "").includes(base), false);
+  const uncommitted = await finishNext({ type: "uncommittedChanges" });
+  equal(uncommitted.user_facing_hint, "current changes");
+  const commit = await finishNext({
+    type: "commit",
+    sha: head,
+    title: " Topic ",
+  });
+  equal(commit.user_facing_hint, `commit ${head.slice(0, 7)}: Topic`);
+  match(
+    fake.prompts.at(-1)?.text ?? "",
+    new RegExp(`${head}.*Topic|Topic.*${head}`, "s"),
+  );
+  const untitled = await finishNext({ type: "commit", sha: head });
+  equal(untitled.user_facing_hint, `commit ${head.slice(0, 7)}`);
+  equal(fake.created.at(-1)?.title, `Code review: commit ${head.slice(0, 7)}`);
+  const hinted = await rpc.start({
+    sessionID: "ses_parent",
+    target: { type: "uncommittedChanges" },
+    user_facing_hint: "My hint",
+  });
+  equal(hinted.user_facing_hint, "My hint");
+  fake.finish(hinted.delegateSessionID, "succeeded", reply);
+  await rpc.wait({ sessionID: "ses_parent", turnID: hinted.turn.id });
+});
+
+await test("a review inherits the parent model, a chosen model, or the configured one", async (t) => {
+  const inherit = await boot(t);
+  const first = await inherit.rpc.start({
+    sessionID: "ses_parent",
+    target: custom,
+    model: { providerID: "anthropic", id: "claude", variant: "fast" },
+  });
+  deepEqual(inherit.fake.created[0]?.model, {
+    providerID: "anthropic",
+    id: "claude",
+    variant: "fast",
+  });
+  inherit.fake.finish(first.delegateSessionID, "succeeded", reply);
+  await inherit.rpc.wait({ sessionID: "ses_parent", turnID: first.turn.id });
+  const bare = inherit.fake.addSession({
+    id: "ses_bare",
+    model: { providerID: "openai", id: "gpt" },
+  });
+  const second = await inherit.rpc.start({
+    sessionID: bare.id,
+    target: custom,
+  });
+  deepEqual(inherit.fake.created[1]?.model, {
+    providerID: "openai",
+    id: "gpt",
+  });
+  inherit.fake.finish(second.delegateSessionID, "succeeded", reply);
+  await inherit.rpc.wait({ sessionID: bare.id, turnID: second.turn.id });
+  const modelless = inherit.fake.addSession({ id: "ses_none" });
+  const third = await inherit.rpc.start({
+    sessionID: modelless.id,
+    target: custom,
+  });
+  equal(inherit.fake.created[2]?.model, undefined);
+  inherit.fake.finish(third.delegateSessionID, "succeeded", reply);
+  await inherit.rpc.wait({ sessionID: modelless.id, turnID: third.turn.id });
+
+  const enabled = (id: string, variants: string[], on = true) => ({
+    providerID: "fixture",
+    id,
+    enabled: on,
+    variants: variants.map((variant) => ({ id: variant })),
+  });
+  const configured = await boot(t, {
+    options: { review_model: "fixture/reviewer" },
+    models: [
+      enabled("reviewer", ["low", "medium", "max"]),
+      enabled("off", [], false),
+    ],
+  });
+  const kept = await configured.rpc.start({
+    sessionID: "ses_parent",
+    target: custom,
+    model: { providerID: "openai", id: "gpt", variant: "medium" },
+  });
+  deepEqual(configured.fake.created[0]?.model, {
+    providerID: "fixture",
+    id: "reviewer",
+    variant: "medium",
+  });
+  configured.fake.finish(kept.delegateSessionID, "succeeded", reply);
+  await configured.rpc.wait({ sessionID: "ses_parent", turnID: kept.turn.id });
+  const fallback = await configured.rpc.start({
+    sessionID: "ses_parent",
+    target: custom,
+  });
+  deepEqual(configured.fake.created[1]?.model, {
+    providerID: "fixture",
+    id: "reviewer",
+    variant: "medium",
+  });
+  configured.fake.finish(fallback.delegateSessionID, "succeeded", reply);
+  await configured.rpc.wait({
+    sessionID: "ses_parent",
+    turnID: fallback.turn.id,
+  });
+  const empty = configured.fake.addSession({
+    id: "ses_empty",
+    model: { providerID: "openai", id: "gpt", variant: "" },
+  });
+  const plain = await configured.rpc.start({
+    sessionID: empty.id,
+    target: custom,
+  });
+  deepEqual(configured.fake.created[2]?.model, {
+    providerID: "fixture",
+    id: "reviewer",
+    variant: "",
+  });
+  configured.fake.finish(plain.delegateSessionID, "succeeded", reply);
+  await configured.rpc.wait({ sessionID: empty.id, turnID: plain.turn.id });
+  const unset = configured.fake.addSession({ id: "ses_unset" });
+  const last = await configured.rpc.start({
+    sessionID: unset.id,
+    target: custom,
+  });
+  deepEqual(configured.fake.created[3]?.model, {
+    providerID: "fixture",
+    id: "reviewer",
+  });
+  configured.fake.finish(last.delegateSessionID, "succeeded", reply);
+  await configured.rpc.wait({ sessionID: unset.id, turnID: last.turn.id });
+});
+
+await test("a configured review model must be enabled and offer the requested variant", async (t) => {
+  const models = [
+    {
+      providerID: "fixture",
+      id: "reviewer",
+      enabled: true,
+      variants: [{ id: "low" }],
+    },
+    { providerID: "fixture", id: "off", enabled: false, variants: [] },
+  ];
+  const missing = await boot(t, {
+    options: { review_model: "fixture/absent" },
+    models,
+  });
+  await failure(
+    missing.rpc.start({ sessionID: "ses_parent", target: custom }),
+    /Review model is unavailable: fixture\/absent/,
+  );
+  const disabled = await boot(t, {
+    options: { review_model: "fixture/off" },
+    models,
+  });
+  await failure(
+    disabled.rpc.start({ sessionID: "ses_parent", target: custom }),
+    /Review model is unavailable: fixture\/off/,
+  );
+  const variant = await boot(t, {
+    options: { review_model: "fixture/reviewer#ultra" },
+    models,
+  });
+  await failure(
+    variant.rpc.start({ sessionID: "ses_parent", target: custom }),
+    /Review model variant is unavailable: fixture\/reviewer#ultra/,
+  );
+  equal(variant.fake.created.length, 0);
+});
+
+await test("start refuses invalid targets, busy parents, other locations and aborted requests", async (t) => {
+  const { fake, rpc } = await boot(t);
+  await failure(
+    rpc.start({
+      sessionID: "ses_parent",
+      target: { type: "baseBranch", branch: " " },
+    }),
+    /branch must not be empty/,
+  );
+  fake.addSession({ id: "ses_busy", busy: 20, idle: 10 });
+  await failure(
+    rpc.start({ sessionID: "ses_busy", target: custom }),
+    /Wait for the current turn to finish/,
+  );
+  fake.addSession({ id: "ses_elsewhere", directory: "/somewhere/else" });
+  await failure(
+    rpc.start({ sessionID: "ses_elsewhere", target: custom }),
+    /Use the parent session's location/,
+  );
+  await failure(
+    rpc.start({ sessionID: "ses_unknown", target: custom }),
+    /not found/,
+  );
+  const aborted = AbortSignal.abort(new Error("The request was cancelled"));
+  await failure(
+    rpc.start({ sessionID: "ses_parent", target: custom }, aborted),
+    /cancelled/,
+  );
+  equal(fake.created.length, 0);
+  fake.addSession({ id: "ses_idle", busy: 10, idle: 20 });
+  const run = await rpc.start({ sessionID: "ses_idle", target: custom });
+  fake.finish(run.delegateSessionID, "succeeded", reply);
+  await rpc.wait({ sessionID: "ses_idle", turnID: run.turn.id });
+});
+
+await test("a second review is refused while the first one is running", async (t) => {
+  const { fake, rpc } = await boot(t);
+  const run = await rpc.start({ sessionID: "ses_parent", target: custom });
+  await failure(
+    rpc.start({ sessionID: "ses_parent", target: custom }),
+    /'\/review' is unavailable while code review is running\./,
+  );
+  equal(fake.created.length, 1);
+  fake.finish(run.delegateSessionID, "succeeded", reply);
+  await rpc.wait({ sessionID: "ses_parent", turnID: run.turn.id });
+  const next = await rpc.start({ sessionID: "ses_parent", target: custom });
+  notEqual(next.turn.id, run.turn.id);
+  fake.finish(next.delegateSessionID, "succeeded", reply);
+  await rpc.wait({ sessionID: "ses_parent", turnID: next.turn.id });
+});
+
+await test("a failed prompt removes the child session and leaves the parent free", async (t) => {
+  const { fake, rpc } = await boot(t);
+  fake.control.failPrompt = new Error("The model is down");
+  await failure(
+    rpc.start({ sessionID: "ses_parent", target: custom }),
+    /The model is down/,
+  );
+  deepEqual(fake.removed, ["ses_child_1"]);
+  equal(fake.storage.has("active/ses_parent"), false);
+  deepEqual(fake.emitted, []);
+  deepEqual(await rpc.status({ sessionID: "ses_parent" }), {
+    active: null,
+    latest: null,
+  });
+  fake.control.failPrompt = undefined;
+  const run = await rpc.start({ sessionID: "ses_parent", target: custom });
+  equal(run.delegateSessionID, "ses_child_2");
+  fake.finish(run.delegateSessionID, "succeeded", reply);
+  await rpc.wait({ sessionID: "ses_parent", turnID: run.turn.id });
+});
+
+await test("while a review is starting the session refuses new work", async (t) => {
+  const { fake, rpc } = await boot(t);
+  let open: () => void = () => undefined;
+  fake.control.gate = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  const starting = rpc.start({ sessionID: "ses_parent", target: custom });
+  await rejects(
+    fake.hooks.prompt("ses_parent"),
+    /Steer messages aren't supported/,
+  );
+  await failure(
+    rpc.start({ sessionID: "ses_parent", target: custom }),
+    /unavailable while code review is running/,
+  );
+  deepEqual(await rpc.cancel({ sessionID: "ses_parent" }), {
+    interrupted: false,
+  });
+  deepEqual(await rpc.status({ sessionID: "ses_parent" }), {
+    active: null,
+    latest: null,
+  });
+  const command = fake.commands.get("review");
+  ok(command);
+  await rejects(
+    command.execute({
+      sessionID: "ses_parent",
+      prompt: { text: "" },
+      delivery: "steer",
+    }),
+    /unavailable while code review is running/,
+  );
+  open();
+  const run = await starting;
+  fake.finish(run.delegateSessionID, "succeeded", reply);
+  await rpc.wait({ sessionID: "ses_parent", turnID: run.turn.id });
+});
+
+await test("steering a session during a review is refused until the review ends", async (t) => {
+  const { fake, rpc } = await boot(t);
+  await fake.hooks.prompt("ses_parent");
+  const run = await rpc.start({ sessionID: "ses_parent", target: custom });
+  await rejects(
+    fake.hooks.prompt("ses_parent"),
+    /Steer messages aren't supported during \/review\. Press Ctrl\+C/,
+  );
+  await fake.hooks.prompt("ses_other");
+  fake.finish(run.delegateSessionID, "succeeded", reply);
+  await rpc.wait({ sessionID: "ses_parent", turnID: run.turn.id });
+  await fake.hooks.prompt("ses_parent");
+});
+
+await test("cancel interrupts the reviewer and reports an interrupted review", async (t) => {
+  const { fake, rpc } = await boot(t);
+  deepEqual(await rpc.cancel({ sessionID: "ses_parent" }), {
+    interrupted: false,
+  });
+  const run = await rpc.start({ sessionID: "ses_parent", target: custom });
+  deepEqual(
+    await rpc.cancel({ sessionID: "ses_parent", delegateSessionID: "ses_x" }),
+    { interrupted: false },
+  );
+  deepEqual(fake.interrupts, []);
+  deepEqual(
+    await rpc.cancel({
+      sessionID: "ses_parent",
+      delegateSessionID: run.delegateSessionID,
+    }),
+    { interrupted: true },
+  );
+  deepEqual(fake.interrupts, [
+    { sessionID: run.delegateSessionID, resume: false },
+  ]);
+  const report = await rpc.wait({
+    sessionID: "ses_parent",
+    turnID: run.turn.id,
+  });
+  equal(report.turn.status, "interrupted");
+  equal(report.review_output, null);
+  equal(report.review, "Reviewer failed to output a response.");
+  match(report.text, /Review was interrupted/);
+  deepEqual(fake.storage.get("latest/ses_parent"), report);
+  await rejects(rpc.cancel({ sessionID: "ses_unknown" }), /not found/);
+});
+
+await test("a failed or silent reviewer is reported as such", async (t) => {
+  const { fake, rpc } = await boot(t);
+  const failed = await rpc.start({ sessionID: "ses_parent", target: custom });
+  fake.find(failed.delegateSessionID).messages.push({
+    type: "assistant",
+    finish: "stop",
+    content: [{ type: "text", text: reply }],
+  });
+  fake.finish(failed.delegateSessionID, "failed");
+  const failedReport = await rpc.wait({
+    sessionID: "ses_parent",
+    turnID: failed.turn.id,
+  });
+  equal(failedReport.turn.status, "failed");
+  equal(failedReport.text, "Reviewer failed to output a response.");
+
+  const silent = await rpc.start({ sessionID: "ses_parent", target: custom });
+  fake.finish(silent.delegateSessionID, "succeeded");
+  const silentReport = await rpc.wait({
+    sessionID: "ses_parent",
+    turnID: silent.turn.id,
+  });
+  equal(silentReport.turn.status, "completed");
+  equal(silentReport.review_output, null);
+  equal(silentReport.text, "Reviewer failed to output a response.");
+
+  const prose = await rpc.start({ sessionID: "ses_parent", target: custom });
+  const child = fake.find(prose.delegateSessionID);
+  child.messages.push(
+    { type: "user" },
+    {
+      type: "assistant",
+      finish: "stop",
+      content: [
+        { type: "reasoning" },
+        { type: "text", text: "The patch looks " },
+        { type: "text", text: "fine." },
+      ],
+    },
+    {
+      type: "assistant",
+      finish: "tool-calls",
+      content: [{ type: "text", text: "ignored" }],
+    },
+    { type: "assistant", content: [{ type: "text", text: "unfinished" }] },
+    { type: "assistant", finish: "stop", content: [{ type: "tool" }] },
+  );
+  fake.finish(prose.delegateSessionID, "succeeded");
+  const proseReport = await rpc.wait({
+    sessionID: "ses_parent",
+    turnID: prose.turn.id,
+  });
+  equal(
+    proseReport.review_output?.overall_explanation,
+    "The patch looks fine.",
+  );
+  equal(proseReport.text, "The patch looks fine.");
+});
+
+await test("a reviewer session that disappears is reported as interrupted", async (t) => {
+  const { fake, rpc } = await boot(t);
+  const run = await rpc.start({ sessionID: "ses_parent", target: custom });
+  fake.vanish(run.delegateSessionID);
+  const report = await rpc.wait({
+    sessionID: "ses_parent",
+    turnID: run.turn.id,
+  });
+  equal(report.turn.status, "interrupted");
+  deepEqual(await rpc.status({ sessionID: "ses_parent" }), {
+    active: null,
+    latest: report,
+  });
+});
+
+await test("a parent that vanished mid-review gets a report but no stored handoff", async (t) => {
+  const { fake, rpc } = await boot(t);
+  const run = await rpc.start({ sessionID: "ses_parent", target: custom });
+  const gone = Object.assign(new Error("gone"), {
+    _tag: "Session.NotFoundError",
+  });
+  fake.control.failSynthetic = gone;
+  fake.finish(run.delegateSessionID, "succeeded", reply);
+  const report = await rpc.wait({
+    sessionID: "ses_parent",
+    turnID: run.turn.id,
+  });
+  equal(report.turn.status, "completed");
+  equal(fake.storage.has("latest/ses_parent"), false);
+  equal(fake.storage.has(`exit/${run.turn.id}`), false);
+  equal(fake.emitted.at(-1)?.name, "exited");
+});
+
+await test("a wait failure frees the session and is logged", async (t) => {
+  const logged = mock.method(console, "error", () => undefined);
+  t.after(() => {
+    logged.mock.restore();
+  });
+  const { fake, rpc } = await boot(t);
+  fake.control.failWait = new Error("The server stopped");
+  await rpc.start({ sessionID: "ses_parent", target: custom });
+  await until(() => logged.mock.callCount() > 0, "the failure log");
+  equal(logged.mock.calls[0]?.arguments[0], "Could not finish /review:");
+  deepEqual(await rpc.status({ sessionID: "ses_parent" }), {
+    active: null,
+    latest: null,
+  });
+});
+
+await test("ephemeral reviews leave no stored report and drop the in-memory one with the session", async (t) => {
+  const { fake, rpc } = await boot(t);
+  const run = await rpc.start({
+    sessionID: "ses_parent",
+    target: custom,
+    ephemeral: true,
+  });
+  equal(run.ephemeral, true);
+  fake.finish(run.delegateSessionID, "succeeded", reply);
+  const report = await rpc.wait({
+    sessionID: "ses_parent",
+    turnID: run.turn.id,
+  });
+  deepEqual(fake.removed, [run.delegateSessionID]);
+  deepEqual(fake.synthetics, []);
+  equal(fake.storage.has("latest/ses_parent"), false);
+  deepEqual((await rpc.status({ sessionID: "ses_parent" })).latest, report);
+  deepEqual(await rpc.wait({ sessionID: "ses_parent" }), report);
+  deepEqual(
+    await rpc.wait({
+      sessionID: "ses_parent",
+      reviewThreadId: run.delegateSessionID,
+    }),
+    report,
+  );
+  fake.push({ type: "session.deleted", data: { sessionID: "ses_parent" } });
+  let latest = (await rpc.status({ sessionID: "ses_parent" })).latest;
+  for (let tries = 0; latest !== null && tries < 50; tries += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+    latest = (await rpc.status({ sessionID: "ses_parent" })).latest;
+  }
+  equal(latest, null);
+  const again = await rpc.start({
+    sessionID: "ses_parent",
+    target: custom,
+    ephemeral: true,
+  });
+  fake.vanish(again.delegateSessionID);
+  const second = await rpc.wait({
+    sessionID: "ses_parent",
+    turnID: again.turn.id,
+  });
+  equal(second.turn.status, "interrupted");
+});
+
+await test("reviewer tool activity is published for the running review only", async (t) => {
+  const { fake, rpc } = await boot(t);
+  const run = await rpc.start({ sessionID: "ses_parent", target: custom });
+  const activity = () =>
+    fake.emitted
+      .filter((event) => event.name === "activity")
+      .map((event) => event.data);
+  fake.push({
+    type: "session.tool.input.started",
+    data: { sessionID: "ses_unrelated", id: "call_0", name: "read" },
+  });
+  fake.push({
+    type: "session.tool.input.started",
+    data: { sessionID: run.delegateSessionID, id: "call_1", name: "grep" },
+  });
+  fake.push({
+    type: "session.tool.success",
+    data: { sessionID: run.delegateSessionID, id: "call_1" },
+  });
+  fake.push({
+    type: "session.tool.input.started",
+    data: { sessionID: run.delegateSessionID, id: "call_2", name: "read" },
+  });
+  fake.push({
+    type: "session.tool.failed",
+    data: { sessionID: run.delegateSessionID, id: "call_2" },
+  });
+  fake.push({
+    type: "session.tool.success",
+    data: { sessionID: run.delegateSessionID, id: "call_unknown" },
+  });
+  await until(() => activity().length >= 4, "the activity events");
+  deepEqual(activity(), [
+    {
+      sessionID: "ses_parent",
+      turnID: run.turn.id,
+      tool: "grep",
+      state: "started",
+    },
+    {
+      sessionID: "ses_parent",
+      turnID: run.turn.id,
+      tool: "grep",
+      state: "completed",
+    },
+    {
+      sessionID: "ses_parent",
+      turnID: run.turn.id,
+      tool: "read",
+      state: "started",
+    },
+    {
+      sessionID: "ses_parent",
+      turnID: run.turn.id,
+      tool: "read",
+      state: "failed",
+    },
+  ]);
+  fake.finish(run.delegateSessionID, "succeeded", reply);
+  await rpc.wait({ sessionID: "ses_parent", turnID: run.turn.id });
+});
+
+await test("reviews left running by a previous server are picked up at startup", async (t) => {
+  const repo = repository();
+  const run = {
+    sessionID: "ses_parent",
+    reviewThreadId: "ses_parent",
+    delegateSessionID: "ses_leftover",
+    turn: { id: "msg_leftover", status: "inProgress" },
+    target: { type: "uncommittedChanges" },
+    user_facing_hint: "current changes",
+    directory: repo.directory,
+  };
+  const elsewhere = { ...run, sessionID: "ses_other", directory: "/other" };
+  const fake = fakeServerHost({ directory: repo.directory });
+  fake.addSession({ id: "ses_parent" });
+  fake.addSession({ id: "ses_leftover" });
+  fake.storage.set("active/ses_parent", run);
+  fake.storage.set("active/ses_other", elsewhere);
+  fake.storage.set("active/ses_garbage", { nothing: "useful" });
+  const stop = await setup(fake.host);
+  t.after(() => {
+    stop();
+    rmSync(repo.directory, { recursive: true, force: true });
+  });
+  fake.finish("ses_leftover", "succeeded", reply);
+  await until(
+    () => fake.emitted.some((event) => event.name === "exited"),
+    "the recovered review to finish",
+  );
+  const [exited] = fake.emitted;
+  equal(exited?.name, "exited");
+  equal(fake.storage.has("active/ses_parent"), false);
+  deepEqual(fake.storage.get("active/ses_other"), elsewhere);
+  const report = fake.storage.get("latest/ses_parent");
+  ok(report !== undefined && typeof report === "object");
+  equal(fake.synthetics.length, 1);
+});
+
+await test("review records from older versions are still understood", async (t) => {
+  const { fake, rpc } = await boot(t);
+  const legacy = {
+    sessionID: "ses_parent",
+    reviewThreadId: "ses_old_child",
+    turn: { id: "msg_old", status: "completed" },
+    target: { type: "uncommittedChanges" },
+    user_facing_hint: "current changes",
+    review_output: output,
+    text: "Old review text.",
+  };
+  fake.storage.set("latest/ses_parent", legacy);
+  const done = (await rpc.status({ sessionID: "ses_parent" })).latest;
+  ok(done);
+  equal(done.turn.status, "completed");
+  equal(done.delegateSessionID, "ses_old_child");
+  equal(done.reviewThreadId, "ses_parent");
+  equal(done.review, "Old review text.");
+  deepEqual(done.review_output, output);
+
+  fake.storage.set("latest/ses_parent", {
+    ...legacy,
+    review_output: null,
+    text: "Interrupted text.",
+  });
+  const cut = (await rpc.status({ sessionID: "ses_parent" })).latest;
+  ok(cut);
+  equal(cut.turn.status, "interrupted");
+  equal(cut.review, "Reviewer failed to output a response.");
+  equal(cut.text, "Interrupted text.");
+
+  fake.storage.set("latest/ses_parent", {
+    ...legacy,
+    review_output: { findings: "invalid" },
+  });
+  const odd = (await rpc.status({ sessionID: "ses_parent" })).latest;
+  equal(odd?.review_output, null);
+
+  fake.storage.set("latest/ses_parent", { sessionID: "ses_parent", turn: 1 });
+  equal((await rpc.status({ sessionID: "ses_parent" })).latest, null);
+  fake.storage.set("latest/ses_parent", "garbage");
+  equal((await rpc.status({ sessionID: "ses_parent" })).latest, null);
+  fake.storage.set("latest/ses_parent", {
+    sessionID: "ses_parent",
+    turn: { id: "msg_old" },
+    reviewThreadId: "ses_old_child",
+    target: { type: "uncommittedChanges" },
+    user_facing_hint: "current changes",
+  });
+  equal((await rpc.status({ sessionID: "ses_parent" })).latest, null);
+
+  fake.storage.set("active/ses_parent", {
+    sessionID: "ses_parent",
+    reviewThreadId: "ses_old_child",
+    turn: { id: "msg_old", status: "inProgress" },
+    target: { type: "uncommittedChanges" },
+    user_facing_hint: "current changes",
+  });
+  fake.addSession({ id: "ses_old_child" });
+  const active = (await rpc.status({ sessionID: "ses_parent" })).active;
+  ok(active);
+  equal(active.delegateSessionID, "ses_old_child");
+  equal(active.reviewThreadId, "ses_parent");
+  fake.finish("ses_old_child", "interrupted");
+  await rpc.wait({ sessionID: "ses_parent", turnID: "msg_old" });
+});
+
+await test("a forked session shows the review recorded in its history", async (t) => {
+  const { fake, rpc } = await boot(t);
+  const run = await rpc.start({ sessionID: "ses_parent", target: custom });
+  fake.finish(run.delegateSessionID, "succeeded", reply);
+  const report = await rpc.wait({
+    sessionID: "ses_parent",
+    turnID: run.turn.id,
+  });
+  const recorded = fake.synthetics[0]?.metadata;
+  const fork = fake.addSession({ id: "ses_fork" });
+  fork.messages.push(
+    { type: "user" },
+    { type: "synthetic", metadata: { source: "someone-else", review: {} } },
+    { type: "synthetic" },
+    {
+      type: "synthetic",
+      metadata: { source: reviewer, review: recorded?.["review"] },
+    },
+    { type: "synthetic", metadata: { source: reviewer, review: "bogus" } },
+  );
+  const forked = (await rpc.status({ sessionID: "ses_fork" })).latest;
+  ok(forked);
+  equal(forked.sessionID, "ses_fork");
+  equal(forked.reviewThreadId, "ses_fork");
+  equal(forked.turn.id, report.turn.id);
+  deepEqual(forked.review_output, output);
+  fake.addSession({ id: "ses_blank" });
+  equal((await rpc.status({ sessionID: "ses_blank" })).latest, null);
+});
+
+await test("targets lists local branches or recent commits of the session location", async (t) => {
+  const { fake, rpc, git } = await boot(t, { vcsBranch: "topic" });
+  git("branch", "topic");
+  git("branch", "alpha");
+  writeFileSync(join(fake.host.location.directory, "data.txt"), "two\n");
+  git("commit", "-qam", "Second change");
+  const branches = await rpc.targets({ kind: "branch" });
+  deepEqual(branches, {
+    currentBranch: "topic",
+    branches: ["main", "alpha", "topic"],
+    commits: [],
+  });
+  const commits = await rpc.targets({
+    sessionID: "ses_parent",
+    kind: "commit",
+  });
+  equal(commits.currentBranch, null);
+  deepEqual(commits.branches, []);
+  deepEqual(
+    commits.commits.map((commit) => commit.title),
+    ["Second change", "Baseline"],
+  );
+  equal(commits.commits[0]?.sha, git("rev-parse", "HEAD"));
+  deepEqual(
+    (await rpc.targets({ sessionID: "", kind: "branch" })).branches.length,
+    3,
+  );
+  deepEqual(
+    (await rpc.targets({ sessionID: "ses_parent", kind: "branch" }))
+      .currentBranch,
+    "topic",
+  );
+  fake.addSession({ id: "ses_elsewhere", directory: "/somewhere/else" });
+  await rejects(
+    rpc.targets({ sessionID: "ses_elsewhere", kind: "branch" }),
+    /Use the parent session's location/,
+  );
+});
+
+await test("a detached HEAD has no current branch", async (t) => {
+  const { rpc } = await boot(t);
+  const result = await rpc.targets({ kind: "branch" });
+  equal(result.currentBranch, null);
+  deepEqual(result.branches, ["main"]);
+});
+
+await test("/review without instructions asks the TUI to pick a target", async (t) => {
+  const { fake, rpc } = await boot(t);
+  const command = fake.commands.get("review");
+  ok(command);
+  equal(command.description, "review my current changes and find issues");
+  await command.execute({
+    sessionID: "ses_parent",
+    prompt: { text: "  " },
+    delivery: "steer",
+  });
+  deepEqual(fake.emitted, [
+    { name: "pick", data: { sessionID: "ses_parent" } },
+  ]);
+  const run = await rpc.start({ sessionID: "ses_parent", target: custom });
+  await rejects(
+    command.execute({
+      sessionID: "ses_parent",
+      prompt: { text: "" },
+      delivery: "steer",
+    }),
+    /unavailable while code review is running/,
+  );
+  fake.finish(run.delegateSessionID, "succeeded", reply);
+  await rpc.wait({ sessionID: "ses_parent", turnID: run.turn.id });
+  await rejects(
+    command.execute({
+      sessionID: "ses_unknown",
+      prompt: { text: "" },
+      delivery: "steer",
+    }),
+    /not found/,
+  );
+});
+
+await test("/review with instructions runs the review and waits for it to finish", async (t) => {
+  const { fake } = await boot(t);
+  const command = fake.commands.get("review");
+  ok(command);
+  const finished = command.execute({
+    sessionID: "ses_parent",
+    prompt: { text: " --base main " },
+    delivery: "steer",
+  });
+  await until(() => fake.prompts.length === 1, "the review prompt");
+  equal(fake.created[0]?.title, "Code review: changes against 'main'");
+  equal(fake.control.waitCalls.includes("ses_parent"), false);
+  fake.finish("ses_child_1", "succeeded", reply);
+  await finished;
+  equal(fake.storage.has("active/ses_parent"), false);
+  equal(fake.synthetics.length, 1);
+
+  fake.find("ses_parent").settled = true;
+  const queued = command.execute({
+    sessionID: "ses_parent",
+    prompt: { text: "Focus on error handling" },
+    delivery: "queue",
+  });
+  await until(() => fake.prompts.length === 2, "the queued review prompt");
+  deepEqual(
+    fake.control.waitCalls.filter((id) => id === "ses_parent"),
+    ["ses_parent"],
+  );
+  equal(fake.prompts[1]?.text, "Focus on error handling");
+  fake.finish("ses_child_2", "succeeded", reply);
+  await queued;
+  await rejects(
+    command.execute({
+      sessionID: "ses_parent",
+      prompt: { text: "--base" },
+      delivery: "steer",
+    }),
+  );
+});
+
+await test("stopping the plugin leaves a running review recoverable and silent", async (t) => {
+  const logged = mock.method(console, "error", () => undefined);
+  t.after(() => {
+    logged.mock.restore();
+  });
+  const { fake, rpc, cleanup } = await boot(t);
+  const run = await rpc.start({ sessionID: "ses_parent", target: custom });
+  ok(fake.subscriptions.every((signal) => !signal.aborted));
+  cleanup();
+  ok(fake.subscriptions.every((signal) => signal.aborted));
+  for (let tick = 0; tick < 20; tick += 1)
+    await new Promise((resolve) => setImmediate(resolve));
+  deepEqual(fake.storage.get("active/ses_parent"), run);
+  equal(logged.mock.callCount(), 0);
+  equal(
+    fake.emitted.some((event) => event.name === "exited"),
+    false,
+  );
+});

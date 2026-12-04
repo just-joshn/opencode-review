@@ -182,9 +182,29 @@ function insideRepository(directory) {
 }
 
 /** @param {string} path */
+function inheritedDescriptor(path) {
+  if (path === "/dev/stdout") return 1;
+  if (path === "/dev/stderr") return 2;
+  const number = /^\/(?:dev|proc\/self)\/fd\/(\d+)$/.exec(path)?.[1];
+  return number === undefined ? undefined : Number(number);
+}
+
+/**
+ * @typedef {{ descriptor: number, stdout: boolean, inherited: boolean }} LastMessage
+ * @param {string} path
+ * @returns {LastMessage}
+ */
 function openLastMessage(path) {
+  const inherited = inheritedDescriptor(path);
   try {
-    return openSync(path, "w");
+    if (inherited === undefined)
+      return {
+        descriptor: openSync(path, "w"),
+        stdout: false,
+        inherited: false,
+      };
+    fstatSync(inherited);
+    return { descriptor: inherited, stdout: inherited === 1, inherited: true };
   } catch (error) {
     const errno =
       typeof error === "object" && error !== null && "errno" in error
@@ -196,17 +216,6 @@ function openLastMessage(path) {
       1,
       `Error: Failed to open last message file ${JSON.stringify(path)}: ${detail}`,
     );
-  }
-}
-
-/** @param {number} descriptor */
-function isStdout(descriptor) {
-  try {
-    const out = fstatSync(1);
-    const file = fstatSync(descriptor);
-    return out.dev === file.dev && out.ino === file.ino;
-  } catch {
-    return false;
   }
 }
 
@@ -290,7 +299,7 @@ const toStderr = (text) => {
 /**
  * @param {import("./arguments.mjs").Options} options
  * @param {import("./schema.js").ReviewTarget} target
- * @param {number | undefined} lastMessage
+ * @param {LastMessage | undefined} lastMessage
  */
 async function review(options, target, lastMessage) {
   const directory = realpathSync(process.cwd());
@@ -412,9 +421,9 @@ async function review(options, target, lastMessage) {
     if (
       lastMessage !== undefined &&
       outcome.status === "completed" &&
-      !(printed !== undefined && isStdout(lastMessage))
+      !(printed !== undefined && lastMessage.stdout)
     )
-      writeSync(lastMessage, outcome.text);
+      writeSync(lastMessage.descriptor, outcome.text);
     if (outcome.status !== "completed") process.exitCode = 1;
   } catch (error) {
     if (!before.signal.aborted) throw error;
@@ -465,7 +474,8 @@ async function main() {
   try {
     await review(options, target, lastMessage);
   } finally {
-    if (lastMessage !== undefined) closeSync(lastMessage);
+    if (lastMessage !== undefined && !lastMessage.inherited)
+      closeSync(lastMessage.descriptor);
   }
 }
 

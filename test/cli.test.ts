@@ -465,6 +465,30 @@ await test("a final message is printed once when stdout is the last message file
   equal(outcome.stdout, `${fixtureText}\n`);
 });
 
+await test("inherited descriptors receive the final message without being reopened", async () => {
+  const stderr = await review("ok", [
+    skip,
+    "--uncommitted",
+    "-o",
+    "/dev/stderr",
+  ]);
+  equal(stderr.code, 0);
+  equal(stderr.stdout, `${fixtureText}\n`);
+  ok(stderr.stderr.endsWith(`opencode\n${fixtureText}\n${fixtureText}`));
+  const closed = await review("ok", [
+    skip,
+    "--uncommitted",
+    "-o",
+    "/dev/fd/97",
+  ]);
+  equal(closed.code, 1);
+  equal(
+    closed.stderr,
+    'Error: Failed to open last message file "/dev/fd/97": Bad file descriptor (os error 9)\n',
+  );
+  equal(closed.calls, "");
+});
+
 await test("--json prints exactly the event stream and --ephemeral removes the session", async () => {
   const outcome = await review("ok", [
     skip,

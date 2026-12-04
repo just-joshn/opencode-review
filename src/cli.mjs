@@ -371,15 +371,11 @@ async function review(options, target, lastMessage) {
     before.signal.throwIfAborted();
     const admitted = await startReview(
       () =>
-        rpc(
-          "start",
-          {
-            sessionID: parent,
-            target,
-            ...(options.ephemeral ? { ephemeral: true } : {}),
-          },
-          before.signal,
-        ),
+        rpc("start", {
+          sessionID: parent,
+          target,
+          ...(options.ephemeral ? { ephemeral: true } : {}),
+        }),
       before.signal,
     );
     cancel = () =>

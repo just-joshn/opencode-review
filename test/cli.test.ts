@@ -91,6 +91,7 @@ if (path.startsWith("/api/model/default")) {
     process.exit(1);
   }
   if (mode === "hang-start") await hang();
+  if (mode === "slow-start") await new Promise((resolve) => setTimeout(resolve, 600));
   if (mode === "rejected") {
     process.stdout.write(JSON.stringify({ type: "invalid_request", message: "branch must not be empty" }) + "\\n");
     process.exit(1);
@@ -728,14 +729,29 @@ await test("a Ctrl+C before the review is admitted exits with 130 and prints not
   equal(session.stdout, "");
   equal(session.stderr, "");
   equal(session.calls.includes("/api/rpc/review/start"), false);
-  const start = await review(
-    "hang-start",
-    [skip, "--uncommitted", "--json"],
+});
+
+await test("a Ctrl+C while the review is starting cancels it once OpenCode admits it", async () => {
+  const outcome = await review(
+    "slow-start",
+    [skip, "--uncommitted"],
     ["/review/start"],
   );
-  equal(start.code, 130);
-  equal(start.stderr, "");
-  equal(start.calls.includes("/api/rpc/review/cancel"), false);
+  equal(outcome.code, 1);
+  equal(outcome.stdout, "");
+  equal(outcome.calls.includes("/api/rpc/review/cancel"), true);
+  match(outcome.stderr, /turn interrupted\n$/);
+});
+
+await test("a second Ctrl+C stops a review whose start never answers", async () => {
+  const outcome = await review(
+    "hang-start",
+    [skip, "--uncommitted", "--json"],
+    ["/review/start", "/review/start"],
+  );
+  equal(outcome.code, 130);
+  equal(outcome.stdout, '{"type":"thread.started","thread_id":"ses_parent"}\n');
+  equal(outcome.calls.includes("/api/rpc/review/cancel"), false);
 });
 
 await test("a second Ctrl+C stops a review whose cancellation never answers", async () => {

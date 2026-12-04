@@ -111,27 +111,20 @@ function failure(promise: Promise<unknown>, message: RegExp) {
   });
 }
 
-await test("setup rejects model and tool options that cannot work", async () => {
+await test("setup rejects a review model that cannot work and ignores removed options", async () => {
   const repo = repository();
   try {
-    for (const [options, message] of [
-      [{ review_model: "reviewer" }, /review_model must use/],
-      [{ review_model: 5 }, /review_model must use/],
-      [{ review_tools: ["lookup"] }, /review_tools must be an array/],
-      [{ review_tools: ["bash_run"] }, /review_tools must be an array/],
-      [{ review_tools: ["shell-exec"] }, /review_tools must be an array/],
-      [{ review_tools: "fixture_lookup" }, /review_tools must be an array/],
-    ] as const) {
+    for (const options of [{ review_model: "reviewer" }, { review_model: 5 }]) {
       await rejects(
         setup(fakeServerHost({ directory: repo.directory, options }).host),
-        message,
+        /review_model must use/,
       );
     }
     const accepted = fakeServerHost({
       directory: repo.directory,
       options: {
         review_model: "fixture/reviewer#high",
-        review_tools: ["fixture_lookup"],
+        review_tools: ["anything"],
       },
     });
     const stop = await setup(accepted.host);
@@ -141,7 +134,7 @@ await test("setup rejects model and tool options that cannot work", async () => 
   }
 });
 
-await test("the hidden reviewer agent denies everything except read-only tools", async (t) => {
+await test("the hidden reviewer agent keeps the rubric as its system prompt and the default rules", async (t) => {
   const { fake } = await boot(t);
   const agent = fake.agents.get(reviewer);
   ok(agent);
@@ -149,164 +142,100 @@ await test("the hidden reviewer agent denies everything except read-only tools",
   equal(agent.mode, "subagent");
   equal(agent.description, "Review changes and report actionable findings");
   match(agent.system ?? "", /review/i);
-  deepEqual(agent.permissions.slice(0, 5), [
-    { action: "*", resource: "*", effect: "deny" },
-    { action: "read", resource: "*", effect: "allow" },
-    { action: "glob", resource: "*", effect: "allow" },
-    { action: "grep", resource: "*", effect: "allow" },
-    { action: "review_git", resource: "*", effect: "allow" },
-  ]);
-  deepEqual(agent.permissions.slice(5), [
+  deepEqual(agent.permissions, [
+    { action: "*", resource: "*", effect: "allow" },
     { action: "bash", resource: "*", effect: "ask" },
   ]);
 });
 
-await test("the reviewer sees only read tools and other agents never see review_git", async (t) => {
-  const { fake } = await boot(t, {
-    options: { review_tools: ["fixture_lookup"] },
-  });
+await test("the reviewer is offered the parent's tools except web, subagent, todo and question tools", async (t) => {
+  const { fake } = await boot(t);
   const available = [
+    "shell",
+    "edit",
+    "write",
+    "patch",
     "read",
     "glob",
     "grep",
-    "review_git",
-    "bash",
-    "edit",
-    "fixture_lookup",
-    "other_tool",
+    "skill",
+    "webfetch",
+    "websearch",
+    "subagent",
+    "todowrite",
+    "question",
+    "opencode_session_interrupt",
+    "opencode_read_mcp_resource",
+    "server_lookup",
+    "fixture_plugin_tool",
   ];
   deepEqual(fake.hooks.context(reviewer, available), [
-    "read",
-    "glob",
-    "grep",
-    "review_git",
-    "fixture_lookup",
-  ]);
-  deepEqual(fake.hooks.context("build", available), [
-    "read",
-    "glob",
-    "grep",
-    "bash",
+    "shell",
     "edit",
-    "fixture_lookup",
-    "other_tool",
+    "write",
+    "patch",
+    "read",
+    "glob",
+    "grep",
+    "skill",
+    "opencode_read_mcp_resource",
+    "server_lookup",
+    "fixture_plugin_tool",
   ]);
+  deepEqual(fake.hooks.context("build", available), available);
 });
 
-await test("review permissions refuse approval prompts and unlisted actions", async (t) => {
+await test("review permissions never ask and use the reference refusal texts", async (t) => {
   const { fake, rpc } = await boot(t);
   const run = await rpc.start({ sessionID: "ses_parent", target: custom });
-  const asks = (sessionID: string, agent: string | undefined, action: string) =>
+  const decide = (
+    action: string,
+    effect: "ask" | "allow" | "deny",
+    sessionID = run.delegateSessionID,
+    agent: string | null = reviewer,
+  ) =>
     fake.hooks.permission({
       sessionID,
-      ...(agent === undefined ? {} : { agent }),
+      ...(agent === null ? {} : { agent }),
       action,
-      effect: "ask",
+      effect,
     });
-  const refusal = "Code review cannot request approval or use this action.";
-  deepEqual(asks("ses_other", reviewer, "read"), {
+  const shell = "approval policy is Never; reject command";
+  const mcp = "MCP tool call requires approval, but approval policy is never";
+  const patch =
+    "writing outside of the project; rejected by user approval settings";
+  deepEqual(decide("shell", "ask"), { effect: "deny", message: shell });
+  deepEqual(decide("external_directory", "ask"), {
     effect: "deny",
-    message: refusal,
+    message: shell,
   });
-  deepEqual(
-    fake.hooks.permission({
-      sessionID: "ses_other",
-      agent: reviewer,
-      action: "read",
-      effect: "allow",
-    }),
-    { effect: "allow", message: undefined },
-  );
-  deepEqual(
-    fake.hooks.permission({
-      sessionID: "ses_other",
-      agent: reviewer,
-      action: "bash",
-      effect: "allow",
-    }),
-    { effect: "deny", message: refusal },
-  );
-  deepEqual(
-    fake.hooks.permission({
-      sessionID: "ses_other",
-      agent: reviewer,
-      action: "external_directory",
-      effect: "allow",
-    }),
-    { effect: "allow", message: undefined },
-  );
-  equal(
-    fake.hooks.permission({
-      sessionID: run.delegateSessionID,
-      action: "edit",
-      effect: "allow",
-    }).effect,
-    "deny",
-  );
-  deepEqual(asks("ses_parent", "build", "bash"), {
+  deepEqual(decide("read", "ask"), { effect: "deny", message: shell });
+  deepEqual(decide("edit", "ask"), { effect: "deny", message: patch });
+  deepEqual(decide("server_lookup", "ask"), { effect: "deny", message: mcp });
+  deepEqual(decide("shell", "allow"), { effect: "allow", message: undefined });
+  deepEqual(decide("edit", "allow"), { effect: "allow", message: undefined });
+  deepEqual(decide("server_lookup", "allow"), {
+    effect: "allow",
+    message: undefined,
+  });
+  for (const action of ["websearch", "webfetch", "subagent", "question"]) {
+    deepEqual(decide(action, "allow"), {
+      effect: "deny",
+      message: `${action} is not available during /review`,
+    });
+  }
+  deepEqual(decide("shell", "ask", "ses_other", reviewer), {
+    effect: "deny",
+    message: shell,
+  });
+  deepEqual(decide("shell", "ask", "ses_parent", "build"), {
     effect: "ask",
     message: undefined,
   });
+  equal(decide("edit", "ask", run.delegateSessionID, null).effect, "deny");
   fake.finish(run.delegateSessionID, "succeeded", reply);
   await rpc.wait({ sessionID: "ses_parent", turnID: run.turn.id });
-  equal(
-    fake.hooks.permission({
-      sessionID: run.delegateSessionID,
-      action: "edit",
-      effect: "allow",
-    }).effect,
-    "allow",
-  );
-});
-
-await test("review_git inspects the repository only for the reviewer", async (t) => {
-  const { fake, directory } = await boot(t);
-  writeFileSync(join(directory, "data.txt"), "two\n");
-  const tool = fake.tools.get("review_git");
-  ok(tool);
-  fake.addSession({
-    id: "ses_review",
-    metadata: { source: reviewer },
-  });
-  fake.addSession({ id: "ses_plain" });
-  const call = (agent: string, sessionID: string, input: unknown) =>
-    tool.execute(input, {
-      agent,
-      sessionID,
-      messageID: "msg_tool",
-      id: "call_tool",
-      signal: new AbortController().signal,
-    });
-  const result = await call(reviewer, "ses_review", { args: ["status"] });
-  match(result.content, /M data\.txt/);
-  deepEqual(fake.assertions, [
-    {
-      sessionID: "ses_review",
-      agent: reviewer,
-      source: { type: "tool", messageID: "msg_tool", id: "call_tool" },
-      action: "review_git",
-      resources: ["status"],
-      save: [],
-    },
-  ]);
-  await rejects(
-    call("build", "ses_review", { args: ["status"] }),
-    /only available during \/review/,
-  );
-  await rejects(
-    call(reviewer, "ses_plain", { args: ["status"] }),
-    /only available during \/review/,
-  );
-  await rejects(call(reviewer, "ses_review", { args: [] }));
-  await rejects(
-    call(reviewer, "ses_review", { args: ["push"] }),
-    /Unsupported review Git command/,
-  );
-  fake.control.failAssert = new Error("Permission denied");
-  await rejects(
-    call(reviewer, "ses_review", { args: ["status"] }),
-    /Permission denied/,
-  );
+  equal(decide("edit", "ask", run.delegateSessionID, null).effect, "ask");
 });
 
 await test("a started review runs in an archived child session and stores its report", async (t) => {
@@ -329,6 +258,14 @@ await test("a started review runs in an archived child session and stores its re
       permissions: [
         { action: "fixture_lookup", resource: "*", effect: "allow" },
         { action: "read", resource: "*.md", effect: "deny" },
+        ...[
+          "websearch",
+          "webfetch",
+          "subagent",
+          "todowrite",
+          "question",
+          "opencode_session_interrupt",
+        ].map((action) => ({ action, resource: "*", effect: "deny" })),
       ],
       metadata: { source: reviewer, reviewParentID: "ses_parent" },
     },

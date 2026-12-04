@@ -7,7 +7,7 @@ import type {
 } from "@opencode/plugin/promise/rpc";
 import { z } from "zod";
 import { targetFromText } from "./arguments.mjs";
-import { localBranches, inspectGit, mergeBase, recentCommits } from "./git.js";
+import { localBranches, mergeBase, recentCommits } from "./git.js";
 import {
   formatExit,
   normalizeTarget,
@@ -81,28 +81,6 @@ type ContextMessage =
         | "shell"
         | "compaction";
     };
-interface ToolContext {
-  readonly agent: string;
-  readonly sessionID: string;
-  readonly messageID: string;
-  readonly id: string;
-  readonly signal: AbortSignal;
-}
-interface ToolDefinition {
-  readonly name: string;
-  readonly description: string;
-  readonly input: {
-    readonly type: "object";
-    readonly properties: Readonly<Record<string, unknown>>;
-    readonly required: readonly string[];
-    readonly additionalProperties: false;
-  };
-  readonly options: { readonly codemode: false };
-  readonly execute: (
-    input: unknown,
-    context: ToolContext,
-  ) => Promise<{ readonly content: string }>;
-}
 interface PermissionRule {
   action: string;
   resource: string;
@@ -241,11 +219,6 @@ export interface Host {
     };
   };
   readonly storage: Context["storage"];
-  readonly tool: {
-    readonly transform: (
-      callback: (editor: { add: (tool: ToolDefinition) => void }) => void,
-    ) => Promise<unknown>;
-  };
   readonly vcs: {
     readonly get: Call<
       Context["vcs"]["get"],
@@ -256,17 +229,38 @@ export interface Host {
 
 const reviewer = "opencode-review";
 const failureFallback = "The reviewer failed.";
-const gitTool = "review_git";
-const readTools = new Set(["read", "glob", "grep", gitTool]);
-const blockedTool =
-  /^(?:web(?:fetch|search)|spawn_agent|subagent|multi_agent|task|goal|shell|bash|edit|write)(?:$|[_-])/;
-const toolNames = z.array(
-  z
-    .string()
-    .regex(/^[\w-]+_[\w-]+$/)
-    .refine((name) => !blockedTool.test(name)),
-);
-const gitInput = z.object({ args: z.tuple([z.string()], z.string()) });
+const excludedTools = new Set([
+  "websearch",
+  "webfetch",
+  "subagent",
+  "todowrite",
+  "question",
+  "opencode_session_interrupt",
+]);
+const shellRejection = "approval policy is Never; reject command";
+const mcpRejection =
+  "MCP tool call requires approval, but approval policy is never";
+const patchRejection =
+  "writing outside of the project; rejected by user approval settings";
+const builtinActions = new Set([
+  "shell",
+  "read",
+  "glob",
+  "grep",
+  "skill",
+  "external_directory",
+]);
+const editActions = new Set(["edit"]);
+const exclusionRules = Array.from(excludedTools, (action) => ({
+  action,
+  resource: "*",
+  effect: "deny" as const,
+}));
+function rejection(action: string) {
+  if (builtinActions.has(action)) return shellRejection;
+  if (editActions.has(action)) return patchRejection;
+  return mcpRejection;
+}
 const json = z.json();
 const steeringError =
   "Steer messages aren't supported during /review. Press Ctrl+C now…";
@@ -307,16 +301,6 @@ export async function setup(ctx: Host) {
       "review_model must use provider/model or provider/model#variant",
     );
   }
-  const extraTools = toolNames
-    .optional()
-    .safeParse(ctx.options["review_tools"]);
-  if (!extraTools.success) {
-    throw new Error(
-      "review_tools must be an array of exact namespaced tool IDs",
-    );
-  }
-  const enabledTools = new Set([...readTools, ...(extraTools.data ?? [])]);
-
   async function parentInfo(sessionID: string) {
     const parent = await ctx.session.get({ sessionID });
     if (parent.location.directory !== ctx.location.directory) {
@@ -619,6 +603,7 @@ export async function setup(ctx: Host) {
         permissions: [
           ...(agent?.permissions ?? []),
           ...(parent.permissions ?? []),
+          ...exclusionRules,
         ],
         metadata: { source: reviewer, reviewParentID: sessionID },
       });
@@ -676,77 +661,22 @@ export async function setup(ctx: Host) {
       agent.mode = "subagent";
       agent.hidden = true;
       agent.system = rubric;
-      agent.permissions = [
-        { action: "*", resource: "*", effect: "deny" },
-        ...Array.from(readTools, (action) => ({
-          action,
-          resource: "*",
-          effect: "allow" as const,
-        })),
-        ...agent.permissions.filter(
-          (rule) => rule.action !== "*" || rule.effect !== "allow",
-        ),
-      ];
-    });
-  });
-  await ctx.tool.transform((editor) => {
-    editor.add({
-      name: gitTool,
-      description:
-        'Inspect this repository with read-only Git. Supply Git arguments without the leading git, for example ["diff", "HEAD"]. Supports status, diff, show, log, merge-base, rev-parse, rev-list and ls-files. Use ["rev-parse", "--show-toplevel"] to get the absolute repository path.',
-      input: {
-        type: "object",
-        properties: {
-          args: { type: "array", items: { type: "string" }, minItems: 1 },
-        },
-        required: ["args"],
-        additionalProperties: false,
-      },
-      options: { codemode: false },
-      async execute(input, context) {
-        if (context.agent !== reviewer)
-          throw new Error("This tool is only available during /review");
-        const session = await ctx.session.get({ sessionID: context.sessionID });
-        if (session.metadata?.["source"] !== reviewer)
-          throw new Error("This tool is only available during /review");
-        const { args } = gitInput.parse(input);
-        await ctx.permission.assert({
-          sessionID: context.sessionID,
-          agent: context.agent,
-          source: {
-            type: "tool",
-            messageID: context.messageID,
-            id: context.id,
-          },
-          action: gitTool,
-          resources: [args[0]],
-          save: [],
-        });
-        return {
-          content: await inspectGit(
-            session.location.directory,
-            args,
-            context.signal,
-          ),
-        };
-      },
     });
   });
   await ctx.session.hook("context", (event) => {
+    if (event.agent !== reviewer) return;
     event.tools = Object.fromEntries(
-      Object.entries(event.tools).filter(([name]) =>
-        event.agent === reviewer ? enabledTools.has(name) : name !== gitTool,
-      ),
+      Object.entries(event.tools).filter(([name]) => !excludedTools.has(name)),
     );
   });
   await ctx.permission.hook("evaluate", (event) => {
     if (event.agent !== reviewer && !delegates.has(event.sessionID)) return;
-    if (
-      event.effect === "ask" ||
-      (event.action !== "external_directory" && !enabledTools.has(event.action))
-    ) {
+    if (excludedTools.has(event.action)) {
       event.effect = "deny";
-      event.message = "Code review cannot request approval or use this action.";
+      event.message = `${event.action} is not available during /review`;
+    } else if (event.effect === "ask") {
+      event.effect = "deny";
+      event.message = rejection(event.action);
     }
   });
   await ctx.session.hook("prompt", async (event) => {

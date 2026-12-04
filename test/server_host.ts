@@ -12,9 +12,6 @@ type HostEvent =
   ReturnType<Host["event"]["subscribe"]> extends AsyncIterable<infer Event>
     ? Event
     : never;
-type Tool = Parameters<
-  Parameters<Parameters<Host["tool"]["transform"]>[0]>[0]["add"]
->[0];
 type Command = Parameters<
   Parameters<Parameters<Host["command"]["transform"]>[0]>[0]["add"]
 >[0];
@@ -125,7 +122,6 @@ export function fakeServerHost(config: FakeOptions) {
   const contextHooks: Parameters<ContextHook>[1][] = [];
   const promptHooks: Parameters<PromptHook>[1][] = [];
   const permissionHooks: Parameters<Host["permission"]["hook"]>[1][] = [];
-  const tools = new Map<string, Tool>();
   const commands = new Map<string, Command>();
   const agents = new Map<
     string,
@@ -404,16 +400,6 @@ export function fakeServerHost(config: FakeOptions) {
         });
       },
     },
-    tool: {
-      transform(callback) {
-        callback({
-          add(tool) {
-            tools.set(tool.name, tool);
-          },
-        });
-        return Promise.resolve(undefined);
-      },
-    },
     vcs: {
       get: () =>
         Promise.resolve({
@@ -487,7 +473,6 @@ export function fakeServerHost(config: FakeOptions) {
     interrupts,
     removed,
     assertions,
-    tools,
     commands,
     agents,
     control,

@@ -1,12 +1,6 @@
-import { deepEqual, equal, match, rejects, throws } from "node:assert/strict";
+import { deepEqual, equal, rejects, throws } from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import {
-  existsSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -15,12 +9,7 @@ import {
   targetFromArgs,
   targetFromText,
 } from "../src/arguments.mjs";
-import {
-  inspectGit,
-  localBranches,
-  mergeBase,
-  recentCommits,
-} from "../src/git.js";
+import { localBranches, mergeBase, recentCommits } from "../src/git.js";
 import {
   formatExit,
   formatFindings,
@@ -324,78 +313,13 @@ await test("base resolution follows the upstream only when ahead, and has a no-b
   }
 });
 
-await test("the Git inspection command accepts read-only arguments and reports rejections", async () => {
+await test("a user abort stops a Git listing", async () => {
   const directory = mkdtempSync(join(tmpdir(), "opencode-review-"));
-  const { signal } = new AbortController();
   try {
     execFileSync("git", ["init", "-q", directory]);
-    writeFileSync(join(directory, "draft.txt"), "fixture");
-    match(
-      await inspectGit(directory, ["status", "--short"], signal),
-      /\?\? draft\.txt/,
-    );
-    equal(
-      await inspectGit(directory, ["ls-files", "--", "draft.txt"], signal),
-      "",
-    );
-    await rejects(
-      inspectGit(directory, [], signal),
-      /Unsupported review Git command/,
-    );
-    await rejects(
-      inspectGit(directory, ["fetch"], signal),
-      /Unsupported review Git command/,
-    );
-    await rejects(
-      inspectGit(directory, ["status", "--verbose"], signal),
-      /Unsupported review Git option/,
-    );
     await rejects(recentCommits(directory, AbortSignal.abort()), {
       name: "AbortError",
     });
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
-});
-
-await test("the Git inspection command does not run programs from repository configuration", async () => {
-  const directory = mkdtempSync(join(tmpdir(), "opencode-review-"));
-  const { signal } = new AbortController();
-  const marker = join(directory, "ran");
-  const program = join(directory, "program.sh");
-  const git = (...args: string[]) =>
-    execFileSync("git", ["-C", directory, ...args], { encoding: "utf8" });
-  try {
-    git("init", "-q", "-b", "main");
-    git("config", "user.name", "Review Fixture");
-    git("config", "user.email", "review@example.com");
-    writeFileSync(join(directory, "data.txt"), "base\n");
-    git("add", "data.txt");
-    git("commit", "-qm", "base");
-    const tree = git("rev-parse", "HEAD^{tree}").trim();
-    const signed = execFileSync(
-      "git",
-      ["-C", directory, "hash-object", "-t", "commit", "-w", "--stdin"],
-      {
-        encoding: "utf8",
-        input: `tree ${tree}\nparent ${git("rev-parse", "HEAD").trim()}\nauthor A <a@example.com> 1 +0000\ncommitter A <a@example.com> 1 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n ZmFrZQ==\n -----END PGP SIGNATURE-----\n\nsigned\n`,
-      },
-    ).trim();
-    git("update-ref", "refs/heads/main", signed);
-    writeFileSync(program, `#!/bin/sh\ntouch '${marker}'\ncat\n`, {
-      mode: 0o755,
-    });
-    git("config", "filter.probe.clean", program);
-    git("config", "filter.probe.required", "true");
-    git("config", "gpg.program", program);
-    git("config", "log.showSignature", "true");
-    writeFileSync(join(directory, ".gitattributes"), "data.txt filter=probe\n");
-    writeFileSync(join(directory, "data.txt"), "changed\n");
-    match(await inspectGit(directory, ["diff"], signal), /\+changed/);
-    match(await inspectGit(directory, ["status"], signal), / M data\.txt/);
-    match(await inspectGit(directory, ["log"], signal), /signed/);
-    match(await inspectGit(directory, ["show", "HEAD"], signal), /signed/);
-    equal(existsSync(marker), false);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

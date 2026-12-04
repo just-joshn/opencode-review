@@ -207,7 +207,7 @@ await test("review permissions never ask and use the reference refusal texts", a
   const shell = "approval policy is Never; reject command";
   const mcp = "MCP tool call requires approval, but approval policy is never";
   const patch =
-    "writing outside of the project; rejected by user approval settings";
+    "patch rejected: writing outside of the project; rejected by user approval settings";
   deepEqual(decide("shell", "ask"), { effect: "deny", message: shell });
   deepEqual(decide("external_directory", "ask"), {
     effect: "deny",

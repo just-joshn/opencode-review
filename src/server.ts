@@ -259,7 +259,7 @@ const shellRejection = "approval policy is Never; reject command";
 const mcpRejection =
   "MCP tool call requires approval, but approval policy is never";
 const patchRejection =
-  "writing outside of the project; rejected by user approval settings";
+  "patch rejected: writing outside of the project; rejected by user approval settings";
 const builtinActions = new Set([
   "shell",
   "read",

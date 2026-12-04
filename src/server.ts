@@ -1,6 +1,10 @@
 import { createHash, randomBytes } from "node:crypto";
 import { Plugin } from "@opencode/plugin";
 import type { Context } from "@opencode/plugin/promise/plugin";
+import type {
+  RpcHandlers,
+  RpcRegistration,
+} from "@opencode/plugin/promise/rpc";
 import { z } from "zod";
 import { targetFromText } from "./arguments.mjs";
 import { localBranches, inspectGit, mergeBase, recentCommits } from "./git.js";
@@ -20,6 +24,231 @@ import {
   type Started,
   type StartInput,
 } from "./rpc.js";
+
+type Call<Method extends (...args: never[]) => Promise<unknown>, Shape> = (
+  ...args: Parameters<Method>
+) => Promise<Shape>;
+type Info<Method extends (...args: never[]) => Promise<unknown>> = Awaited<
+  ReturnType<Method>
+>;
+type SessionApi = Context["session"];
+type AgentInfo = Info<Context["agent"]["get"]>["data"];
+type ModelInfo = Info<Context["model"]["list"]>["data"][number];
+type SessionInfo = Info<SessionApi["get"]>;
+type ParentSession = Pick<
+  SessionInfo,
+  | "agent"
+  | "location"
+  | "metadata"
+  | "model"
+  | "outcome"
+  | "permissions"
+  | "time"
+>;
+type ContextMessage =
+  | {
+      readonly type: "assistant";
+      readonly finish?:
+        | "stop"
+        | "length"
+        | "tool-calls"
+        | "content-filter"
+        | "error"
+        | "unknown"
+        | undefined;
+      readonly content: readonly (
+        | { readonly type: "text"; readonly text: string }
+        | { readonly type: "reasoning" | "tool" }
+      )[];
+    }
+  | {
+      readonly type: "synthetic";
+      readonly metadata?: Readonly<Record<string, unknown>> | undefined;
+    }
+  | {
+      readonly type:
+        | "agent-switched"
+        | "model-switched"
+        | "location-switched"
+        | "user"
+        | "system"
+        | "skill"
+        | "shell"
+        | "compaction"
+        | "idle";
+    };
+interface ToolContext {
+  readonly agent: string;
+  readonly sessionID: string;
+  readonly messageID: string;
+  readonly id: string;
+  readonly signal: AbortSignal;
+}
+interface ToolDefinition {
+  readonly name: string;
+  readonly description: string;
+  readonly input: {
+    readonly type: "object";
+    readonly properties: Readonly<Record<string, unknown>>;
+    readonly required: readonly string[];
+    readonly additionalProperties: false;
+  };
+  readonly options: { readonly codemode: false };
+  readonly execute: (
+    input: unknown,
+    context: ToolContext,
+  ) => Promise<{ readonly content: string }>;
+}
+interface PermissionRule {
+  action: string;
+  resource: string;
+  effect: "allow" | "deny" | "ask";
+}
+interface PermissionEvent {
+  readonly sessionID: string;
+  readonly agent?: string | undefined;
+  readonly action: string;
+  effect: "allow" | "deny" | "ask";
+  message?: string | undefined;
+}
+interface ContextEvent {
+  readonly agent: string;
+  tools: Record<string, { description: string; input: unknown }>;
+}
+interface PromptEvent {
+  readonly sessionID: string;
+}
+interface CommandInput {
+  readonly sessionID: string;
+  readonly prompt: { readonly text: string };
+  readonly delivery: "steer" | "queue";
+}
+type HostEvent =
+  | { readonly type: "session.deleted"; readonly data: { sessionID: string } }
+  | {
+      readonly type: "session.tool.input.started";
+      readonly data: { sessionID: string; id: string; name: string };
+    }
+  | {
+      readonly type: "session.tool.success" | "session.tool.failed";
+      readonly data: { sessionID: string; id: string };
+    };
+/** The part of the OpenCode plugin context that this plugin uses. */
+export interface Host {
+  readonly location: { readonly directory: string };
+  readonly options: Context["options"];
+  readonly agent: {
+    readonly get: Call<
+      Context["agent"]["get"],
+      { readonly data: Pick<AgentInfo, "permissions"> }
+    >;
+    readonly list: Call<
+      Context["agent"]["list"],
+      {
+        readonly data: readonly Pick<
+          AgentInfo,
+          "hidden" | "mode" | "permissions"
+        >[];
+      }
+    >;
+    readonly transform: (
+      callback: (editor: {
+        update: (
+          id: string,
+          update: (agent: {
+            description?: string | undefined;
+            mode: "subagent" | "primary" | "all";
+            hidden: boolean;
+            system?: string | undefined;
+            permissions: PermissionRule[];
+          }) => void,
+        ) => void;
+      }) => void,
+    ) => Promise<unknown>;
+  };
+  readonly command: {
+    readonly transform: (
+      callback: (editor: {
+        add: (command: {
+          readonly name: string;
+          readonly description: string;
+          readonly execute: (input: CommandInput) => Promise<void>;
+        }) => void;
+      }) => void,
+    ) => Promise<unknown>;
+  };
+  readonly event: {
+    readonly subscribe: (options: {
+      readonly types: readonly [
+        "session.tool.input.started",
+        "session.tool.success",
+        "session.tool.failed",
+        "session.deleted",
+      ];
+      readonly signal: AbortSignal;
+    }) => AsyncIterable<HostEvent>;
+  };
+  readonly model: {
+    readonly list: Call<
+      Context["model"]["list"],
+      {
+        readonly data: readonly (Pick<
+          ModelInfo,
+          "enabled" | "id" | "providerID"
+        > & { readonly variants: readonly { readonly id: string }[] })[];
+      }
+    >;
+  };
+  readonly permission: {
+    readonly assert: Context["permission"]["assert"];
+    readonly hook: (
+      name: "evaluate",
+      callback: (event: PermissionEvent) => void,
+    ) => Promise<unknown>;
+  };
+  readonly rpc: {
+    readonly register: (
+      definition: typeof Review,
+      handlers: RpcHandlers<typeof Review>,
+    ) => Promise<Pick<RpcRegistration<typeof Review>, "events">>;
+  };
+  readonly session: {
+    readonly get: Call<SessionApi["get"], ParentSession & { id: string }>;
+    readonly create: Call<SessionApi["create"], { readonly id: string }>;
+    readonly update: SessionApi["update"];
+    readonly remove: SessionApi["remove"];
+    readonly prompt: Call<SessionApi["prompt"], unknown>;
+    readonly synthetic: Call<SessionApi["synthetic"], { readonly id: string }>;
+    readonly interrupt: SessionApi["interrupt"];
+    readonly wait: SessionApi["wait"];
+    readonly context: Call<SessionApi["context"], readonly ContextMessage[]>;
+    readonly instructions: {
+      readonly entry: Pick<SessionApi["instructions"]["entry"], "list" | "put">;
+    };
+    readonly hook: {
+      (
+        name: "context",
+        callback: (event: ContextEvent) => void,
+      ): Promise<unknown>;
+      (
+        name: "prompt",
+        callback: (event: PromptEvent) => Promise<void>,
+      ): Promise<unknown>;
+    };
+  };
+  readonly storage: Context["storage"];
+  readonly tool: {
+    readonly transform: (
+      callback: (editor: { add: (tool: ToolDefinition) => void }) => void,
+    ) => Promise<unknown>;
+  };
+  readonly vcs: {
+    readonly get: Call<
+      Context["vcs"]["get"],
+      { readonly data: { readonly branch: { readonly current?: string } } }
+    >;
+  };
+}
 
 const reviewer = "opencode-review";
 const gitTool = "review_git";
@@ -52,7 +281,7 @@ const isMissingSession = (error: unknown) =>
   "_tag" in error &&
   error._tag === "Session.NotFoundError";
 
-async function setup(ctx: Context) {
+export async function setup(ctx: Host) {
   const lifecycle = new AbortController();
   const starting = new Set<string>();
   const waiting = new Map<string, Promise<Exited>>();

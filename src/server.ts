@@ -131,6 +131,17 @@ async function setup(ctx: Context) {
     return { providerID, id, ...(variant === undefined ? {} : { variant }) };
   }
 
+  async function parentAgent(parent: Awaited<ReturnType<typeof parentInfo>>) {
+    if (parent.agent !== undefined && parent.agent !== "") {
+      return (await ctx.agent.get({ agentID: parent.agent })).data;
+    }
+    const location = { directory: parent.location.directory };
+    const [selected] = (await ctx.agent.list({ location })).data;
+    return selected?.mode !== "subagent" && selected?.hidden === false
+      ? selected
+      : undefined;
+  }
+
   function withNativeIds(value: unknown) {
     if (
       value === null ||
@@ -252,13 +263,15 @@ async function setup(ctx: Context) {
       }
     }
     const output = raw === null ? null : parseOutput(raw);
-    const rendered = formatExit(output);
     const status =
       outcome === "succeeded"
         ? "completed"
         : outcome === "failed"
           ? "failed"
           : "interrupted";
+    const rendered = formatExit(
+      status === "interrupted" ? null : (output ?? parseOutput("")),
+    );
     const report: Exited = {
       ...run,
       turn: { id: run.turn.id, status },
@@ -346,9 +359,7 @@ async function setup(ctx: Context) {
       const [model, instructions, agent] = await Promise.all([
         selectedModel(parent, input.model),
         ctx.session.instructions.entry.list({ sessionID }),
-        parent.agent !== undefined && parent.agent !== ""
-          ? ctx.agent.get({ agentID: parent.agent })
-          : undefined,
+        parentAgent(parent),
       ]);
       signal?.throwIfAborted();
       ephemeral.delete(sessionID);
@@ -358,7 +369,7 @@ async function setup(ctx: Context) {
         agent: reviewer,
         model,
         permissions: [
-          ...(agent?.data.permissions ?? []),
+          ...(agent?.permissions ?? []),
           ...(parent.permissions ?? []),
         ],
         metadata: { source: reviewer, reviewParentID: sessionID },

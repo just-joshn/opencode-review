@@ -1,6 +1,12 @@
-import { deepEqual, equal, rejects, throws } from "node:assert/strict";
+import { deepEqual, equal, ok, rejects, throws } from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -9,7 +15,12 @@ import {
   targetFromArgs,
   targetFromText,
 } from "../src/arguments.mjs";
-import { localBranches, mergeBase, recentCommits } from "../src/git.js";
+import {
+  currentBranch,
+  localBranches,
+  mergeBase,
+  recentCommits,
+} from "../src/git.js";
 import {
   formatExit,
   formatFindings,
@@ -279,6 +290,7 @@ await test("base resolution follows the upstream only when ahead, and has a no-b
       }).trim();
     git("init", "-b", "main");
     equal(await mergeBase(directory, "main"), undefined);
+    equal(await currentBranch(directory), "main");
     deepEqual(await localBranches(directory), []);
     deepEqual(await recentCommits(directory), []);
     git("config", "user.name", "Review Fixture");
@@ -305,7 +317,10 @@ await test("base resolution follows the upstream only when ahead, and has a no-b
     ]);
     git("switch", "--orphan", "unrelated");
     git("commit", "--allow-empty", "-m", "unrelated root");
-    await rejects(mergeBase(directory, "main"), /No common ancestor/);
+    await rejects(
+      mergeBase(directory, "main"),
+      /^Error: git command `git -c safe\.bareRepository=explicit -c core\.hooksPath=\/dev\/null .* merge-base -- [0-9a-f]{40} [0-9a-f]{40}` failed with status exit status: 1: $/,
+    );
     git("branch", "-m", "main", "base");
     deepEqual(await localBranches(directory), ["base", "feature", "unrelated"]);
   } finally {
@@ -321,6 +336,89 @@ await test("a user abort stops a Git listing", async () => {
       name: "AbortError",
     });
   } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+await test("a merge base outside a repository names the directory", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "opencode-review-"));
+  try {
+    await rejects(
+      mergeBase(directory, "main"),
+      (error: unknown) =>
+        error instanceof Error &&
+        error.message ===
+          `${JSON.stringify(directory)} is not a git repository`,
+    );
+    await rejects(
+      mergeBase(join(directory, "missing"), "main"),
+      /is not a git repository|ENOENT/,
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+await test("listings are empty when git is missing and no branch is current when detached", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "opencode-review-"));
+  const path = process.env["PATH"];
+  try {
+    execFileSync("git", ["init", "-q", "-b", "main", directory]);
+    execFileSync(
+      "git",
+      [
+        "-C",
+        directory,
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "base",
+      ],
+      { encoding: "utf8" },
+    );
+    equal(await currentBranch(directory), "main");
+    execFileSync("git", ["-C", directory, "checkout", "-q", "--detach"]);
+    equal(await currentBranch(directory), undefined);
+    process.env["PATH"] = join(directory, "no-such-bin");
+    equal(await currentBranch(directory), undefined);
+    deepEqual(await localBranches(directory), []);
+    deepEqual(await recentCommits(directory), []);
+  } finally {
+    if (path === undefined) delete process.env["PATH"];
+    else process.env["PATH"] = path;
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+await test("a listing that hangs is cut off after five seconds as an empty result", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "opencode-review-"));
+  const path = process.env["PATH"];
+  try {
+    const bin = join(directory, "bin");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "git"), "#!/bin/sh\nexec /bin/sleep 30\n", {
+      mode: 0o755,
+    });
+    process.env["PATH"] = bin;
+    const started = Date.now();
+    const [branch, branches, commits] = await Promise.all([
+      currentBranch(directory),
+      localBranches(directory),
+      recentCommits(directory),
+    ]);
+    equal(branch, undefined);
+    deepEqual(branches, []);
+    deepEqual(commits, []);
+    const elapsed = Date.now() - started;
+    ok(elapsed >= 4_900 && elapsed < 15_000, String(elapsed));
+  } finally {
+    if (path === undefined) delete process.env["PATH"];
+    else process.env["PATH"] = path;
     rmSync(directory, { recursive: true, force: true });
   }
 });

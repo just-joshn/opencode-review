@@ -9,39 +9,60 @@ function exitCode(error: unknown) {
     : undefined;
 }
 
+const mutationTimeoutMs = 15_000;
+const listingTimeoutMs = 5_000;
+
+const baseArguments = [
+  "-c",
+  "safe.bareRepository=explicit",
+  "-c",
+  "core.hooksPath=/dev/null",
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "log.showSignature=false",
+  "--no-pager",
+];
+
+function gitArguments(...args: readonly string[]) {
+  return [...baseArguments, ...args];
+}
+
 async function git(
   directory: string,
   args: readonly string[],
   signal?: AbortSignal,
+  timeout = mutationTimeoutMs,
 ) {
-  const { stdout } = await exec(
-    "git",
-    [
-      "-c",
-      "safe.bareRepository=explicit",
-      "-c",
-      "core.hooksPath=/dev/null",
-      "-c",
-      "core.fsmonitor=false",
-      "-c",
-      "log.showSignature=false",
-      "--no-pager",
-      ...args,
-    ],
-    {
-      cwd: directory,
-      signal,
-      timeout: 15_000,
-      maxBuffer: 2 * 1024 * 1024,
-      env: {
-        ...process.env,
-        GIT_OPTIONAL_LOCKS: "0",
-        GIT_NO_LAZY_FETCH: "1",
-        GIT_TERMINAL_PROMPT: "0",
-      },
+  const { stdout } = await exec("git", gitArguments(...args), {
+    cwd: directory,
+    signal,
+    timeout,
+    maxBuffer: 2 * 1024 * 1024,
+    env: {
+      ...process.env,
+      GIT_OPTIONAL_LOCKS: "0",
+      GIT_NO_LAZY_FETCH: "1",
+      GIT_TERMINAL_PROMPT: "0",
     },
-  );
+  });
   return stdout;
+}
+
+async function listGit(
+  directory: string,
+  args: string[],
+  signal?: AbortSignal,
+) {
+  try {
+    const output = (
+      await git(directory, args, signal, listingTimeoutMs)
+    ).trim();
+    return output === "" ? undefined : output;
+  } catch (error) {
+    if (signal?.aborted === true) throw error;
+    return undefined;
+  }
 }
 
 async function tryGit(directory: string, args: string[], signal?: AbortSignal) {
@@ -55,12 +76,29 @@ async function tryGit(directory: string, args: string[], signal?: AbortSignal) {
   }
 }
 
+async function requireWorkTree(directory: string, signal?: AbortSignal) {
+  const notRepository = new Error(
+    `${JSON.stringify(directory)} is not a git repository`,
+  );
+  try {
+    const inside = await git(
+      directory,
+      ["rev-parse", "--is-inside-work-tree"],
+      signal,
+    );
+    if (inside.trim() !== "true") throw notRepository;
+  } catch (error) {
+    if (error === notRepository || exitCode(error) === 128) throw notRepository;
+    throw error;
+  }
+}
+
 export async function mergeBase(
   directory: string,
   branch: string,
   signal?: AbortSignal,
 ) {
-  await git(directory, ["rev-parse", "--git-dir"], signal);
+  await requireWorkTree(directory, signal);
   const head = await tryGit(
     directory,
     ["rev-parse", "--verify", "HEAD"],
@@ -112,17 +150,20 @@ export async function mergeBase(
       await git(directory, ["merge-base", "--", head, preferred], signal)
     ).trim();
   } catch (error) {
-    if (exitCode(error) === 1) {
-      throw new Error(`No common ancestor for '${branch}' and HEAD.`, {
-        cause: error,
-      });
-    }
-    throw error;
+    if (typeof exitCode(error) !== "number") throw error;
+    const stderr =
+      typeof error === "object" && error !== null && "stderr" in error
+        ? String(error.stderr).trim()
+        : "";
+    throw new Error(
+      `git command \`git ${gitArguments("merge-base", "--", head, preferred).join(" ")}\` failed with status exit status: ${String(exitCode(error))}: ${stderr}`,
+      { cause: error },
+    );
   }
 }
 
 export async function recentCommits(directory: string, signal?: AbortSignal) {
-  const entries = await tryGit(
+  const entries = await listGit(
     directory,
     ["log", "-n", "100", "--format=%H%x00%s"],
     signal,
@@ -134,7 +175,7 @@ export async function recentCommits(directory: string, signal?: AbortSignal) {
 }
 
 export async function localBranches(directory: string, signal?: AbortSignal) {
-  const refs = await tryGit(
+  const refs = await listGit(
     directory,
     [
       "for-each-ref",
@@ -149,4 +190,8 @@ export async function localBranches(directory: string, signal?: AbortSignal) {
   return defaultBranch !== undefined
     ? [defaultBranch, ...names.filter((name) => name !== defaultBranch)]
     : names;
+}
+
+export function currentBranch(directory: string, signal?: AbortSignal) {
+  return listGit(directory, ["branch", "--show-current"], signal);
 }

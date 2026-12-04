@@ -94,7 +94,6 @@ export interface FakeOptions {
   directory: string;
   options?: Record<string, unknown>;
   models?: Awaited<ReturnType<Host["model"]["list"]>>["data"];
-  vcsBranch?: string;
   existingAgents?: Map<string, { permissions: PermissionRuleList }>;
 }
 type PermissionRuleList = {
@@ -399,17 +398,6 @@ export function fakeServerHost(config: FakeOptions) {
           ...(next === undefined ? {} : { next }),
         });
       },
-    },
-    vcs: {
-      get: () =>
-        Promise.resolve({
-          data: {
-            branch:
-              config.vcsBranch === undefined
-                ? {}
-                : { current: config.vcsBranch },
-          },
-        }),
     },
   };
 

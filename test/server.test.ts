@@ -1237,8 +1237,8 @@ await test("a forked session shows the review recorded in its history", async (t
 });
 
 await test("targets lists local branches or recent commits of the session location", async (t) => {
-  const { fake, rpc, git } = await boot(t, { vcsBranch: "topic" });
-  git("branch", "topic");
+  const { fake, rpc, git } = await boot(t);
+  git("switch", "-c", "topic");
   git("branch", "alpha");
   writeFileSync(join(fake.host.location.directory, "data.txt"), "two\n");
   git("commit", "-qam", "Second change");
@@ -1276,10 +1276,26 @@ await test("targets lists local branches or recent commits of the session locati
 });
 
 await test("a detached HEAD has no current branch", async (t) => {
-  const { rpc } = await boot(t);
+  const { rpc, git } = await boot(t);
+  git("checkout", "-q", "--detach");
   const result = await rpc.targets({ kind: "branch" });
   equal(result.currentBranch, null);
   deepEqual(result.branches, ["main"]);
+});
+
+await test("targets outside a repository are empty lists", async (t) => {
+  const { fake, rpc, directory } = await boot(t);
+  rmSync(join(directory, ".git"), { recursive: true });
+  deepEqual(await rpc.targets({ kind: "branch" }), {
+    currentBranch: null,
+    branches: [],
+    commits: [],
+  });
+  deepEqual(
+    (await rpc.targets({ sessionID: "ses_parent", kind: "commit" })).commits,
+    [],
+  );
+  equal(fake.created.length, 0);
 });
 
 await test("/review without instructions asks the TUI to pick a target", async (t) => {

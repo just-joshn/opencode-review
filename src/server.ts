@@ -7,7 +7,12 @@ import type {
 } from "@opencode/plugin/promise/rpc";
 import { z } from "zod";
 import { targetFromText } from "./arguments.mjs";
-import { localBranches, mergeBase, recentCommits } from "./git.js";
+import {
+  currentBranch,
+  localBranches,
+  mergeBase,
+  recentCommits,
+} from "./git.js";
 import {
   formatExit,
   normalizeTarget,
@@ -238,12 +243,6 @@ export interface Host {
     };
   };
   readonly storage: Context["storage"];
-  readonly vcs: {
-    readonly get: Call<
-      Context["vcs"]["get"],
-      { readonly data: { readonly branch: { readonly current?: string } } }
-    >;
-  };
 }
 
 const reviewer = "opencode-review";
@@ -981,12 +980,9 @@ export async function setup(ctx: Host) {
               commits: await recentCommits(location.directory, context.signal),
             };
           }
-          const info = await ctx.vcs.get(
-            { location },
-            { signal: context.signal },
-          );
           return {
-            currentBranch: info.data.branch.current ?? null,
+            currentBranch:
+              (await currentBranch(location.directory, context.signal)) ?? null,
             branches: await localBranches(location.directory, context.signal),
             commits: [],
           };

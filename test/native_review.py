@@ -302,6 +302,50 @@ def verify_cli():
     assert entered["directory"] != str(REPO) and exited["turn"]["status"] == "completed"
 
 
+def interrupt_active_review(parent, tmux, see, pane):
+    WAITING.clear()
+    RELEASE.clear()
+    send = lambda *keys: tmux("send-keys", "-t", "review:0.0", *keys)
+    send("-l", "/review Fixture interrupt review")
+    send("Enter")
+    see(rb"esc to interrupt")
+    assert WAITING.wait(12), "Model did not enter the blocking fixture"
+    assert rpc("status", sessionID=parent)["active"] is not None
+    send("-l", "/rev")
+    see(rb"review my current changes and find issues")
+    send("Escape")
+    time.sleep(0.8)
+    assert b"review my current changes and find issues" not in pane(), pane().decode()
+    assert rpc("status", sessionID=parent)["active"] is not None, "Esc closed the autocomplete and the review"
+    send("C-u")
+    send("-l", "Hello during review")
+    send("Enter")
+    see(rb"Steer messages aren't supported during /review")
+    held = len([item for item in REQUESTS if item["model"] == "parent" and "Hello during review" in json.dumps(item["messages"])])
+    assert held == 0, "The prompt was delivered during the review"
+    send("Escape")
+    deadline = time.monotonic() + 20
+    while True:
+        latest = rpc("status", sessionID=parent)["latest"]
+        if latest and latest["user_facing_hint"] == "Fixture interrupt review" and latest["turn"]["status"] == "interrupted":
+            break
+        assert time.monotonic() < deadline, latest
+        time.sleep(0.1)
+    RELEASE.set()
+    deadline = time.monotonic() + 20
+    while True:
+        delivered = [item for item in REQUESTS if item["model"] == "parent" and "Hello during review" in json.dumps(item["messages"])]
+        if delivered:
+            break
+        assert time.monotonic() < deadline, "The held prompt was never delivered"
+        time.sleep(0.1)
+    messages = delivered[-1]["messages"]
+    order = [json.dumps(message) for message in messages]
+    review = next(i for i, text in enumerate(order) if "<user_action>" in text and "interrupted" in text)
+    prompt = next(i for i, text in enumerate(order) if "Hello during review" in text)
+    assert review < prompt, (review, prompt)
+
+
 def verify_tui(parent):
     server_name = f"review-probe-{os.getpid()}"
     binary = shutil.which("tmux")
@@ -324,6 +368,9 @@ def verify_tui(parent):
         see(rb"OpenCode|review")
         tmux("send-keys", "-t", "review:0.0", "-l", "/review")
         see(rb"review my current changes and find issues")
+        autocomplete = pane()
+        assert autocomplete.count(b"review my current changes and find issues") == 1, autocomplete.decode()
+        assert b"defaults to uncommitted" not in autocomplete, autocomplete.decode()
         tmux("send-keys", "-t", "review:0.0", "Enter")
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
@@ -358,6 +405,7 @@ def verify_tui(parent):
             time.sleep(0.1)
         else:
             raise AssertionError("Inline review did not finish")
+        interrupt_active_review(parent, tmux, see, pane)
     finally:
         with contextlib.suppress(subprocess.CalledProcessError):
             (OUTPUT / "tui.log").open("ab").write(pane())
@@ -432,7 +480,7 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider) as mock:
                 try:
                     call("/api/info")
                     break
-                except urllib.error.URLError:
+                except (urllib.error.URLError, AssertionError):
                     if server.poll() is not None:
                         raise
                     time.sleep(0.1)

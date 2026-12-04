@@ -249,9 +249,10 @@ export function setup(ctx: Host) {
     }
   }
 
-  async function runReview(instructions?: string) {
+  async function runReview(instructions?: string, gated = false) {
     let sessionID = currentSession();
     if (
+      !gated &&
       sessionID !== undefined &&
       (active()[sessionID] !== undefined ||
         ctx.data.session.status(sessionID) === "running" ||
@@ -391,7 +392,7 @@ export function setup(ctx: Host) {
         const sessionID = currentSession();
         if (sessionID !== undefined && pick() === sessionID) {
           setPick(undefined);
-          runReview().catch((error: unknown) => {
+          runReview(undefined, true).catch((error: unknown) => {
             showError(ui.toast, error);
           });
         }

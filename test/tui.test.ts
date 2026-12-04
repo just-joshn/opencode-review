@@ -629,6 +629,22 @@ await test("the server asking for a picker opens it in the matching session", as
   equal(fake.dialogs.selectCalls.length, 1);
 });
 
+await test("a picker the server already approved opens even while the command that asked for it is pending", async (t) => {
+  const { fake } = boot(t, {
+    ...inSession,
+    status: { ses_parent: "running" },
+    pending: { ses_parent: [{}] },
+  });
+  await show(t, app(fake));
+  fake.script.start = () => Promise.resolve(run);
+  fake.script.wait = () => Promise.resolve(report);
+  fake.dialogs.selects.push({ pick: "Review uncommitted changes" });
+  await fake.emit.pick({ sessionID: "ses_parent" });
+  await settle();
+  deepEqual(fake.toasts, []);
+  equal(fake.calls.start.length, 1);
+});
+
 await test("a picker started by the server reports its errors as toasts", async (t) => {
   const { fake } = boot(t);
   await show(t, app(fake));

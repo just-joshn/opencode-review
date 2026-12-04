@@ -56,6 +56,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
         text = json.dumps(messages, ensure_ascii=False)
         tool_request = "Fixture tool review" in text
         denial_request = "Fixture denied read" in text
+        extra_request = "Fixture extra tool" in text
         tool_done = any(item["role"] == "tool" for item in messages)
         if ("Fixture interrupt review" in text or "Fixture missing reviewer" in text) and request["model"] == "reviewer":
             WAITING.set()
@@ -64,9 +65,11 @@ class Provider(http.server.BaseHTTPRequestHandler):
         if "Fixture model failure" in text and request["model"] == "reviewer":
             self.send_error(400, "Fixture failure")
             return
-        if (tool_request or denial_request) and not tool_done:
-            tool = "read" if denial_request else "review_git"
-            arguments = {"path": str(REPO / ".env")} if denial_request else {"args": ["status"]}
+        if "Fixture empty review" in text and request["model"] == "reviewer":
+            delta, finish = {}, "stop"
+        elif (tool_request or denial_request or extra_request) and not tool_done:
+            tool = "read" if denial_request else "fixture_lookup" if extra_request else "review_git"
+            arguments = {"path": str(REPO / ".env")} if denial_request else {} if extra_request else {"args": ["status"]}
             delta = {"tool_calls": [{
                 "index": 0, "id": "call_fixture", "type": "function",
                 "function": {"name": tool, "arguments": json.dumps(arguments)},
@@ -194,8 +197,24 @@ def verify_rpc():
     assert wait_review(parent, denied)["turn"]["status"] == "completed"
     denied_output = json.dumps([message for message in REQUESTS[-1]["messages"] if message["role"] == "tool"])
     assert "permission" in denied_output.lower() and "REVIEW_PRIVATE_FIXTURE" not in denied_output, denied_output
+    for effect, exposed in [("inherit", True), ("deny", False)]:
+        rules = [] if effect == "inherit" else [{"action": "fixture_lookup", "resource": "*", "effect": effect}]
+        granted = call("/api/session", {"location": {"directory": str(REPO)},
+                                        "model": {"providerID": "fixture", "id": "parent"},
+                                        "permissions": rules})["data"]["id"]
+        extra = rpc("start", sessionID=granted, target={"type": "custom", "instructions": f"Fixture extra tool {effect}"})
+        assert wait_review(granted, extra)["turn"]["status"] == "completed"
+        extra_requests = [item for item in REQUESTS if f"Fixture extra tool {effect}" in json.dumps(item["messages"])]
+        extra_output = json.dumps([message for message in extra_requests[-1]["messages"] if message["role"] == "tool"])
+        assert ("FIXTURE_EXTRA_VALUE" in extra_output) == exposed, (effect, extra_output)
+    empty = rpc("start", sessionID=parent, target={"type": "custom", "instructions": "Fixture empty review"})
+    empty_result = wait_review(parent, empty)
+    assert empty_result["turn"]["status"] == "completed", empty_result
+    assert empty_result["text"] == "Reviewer failed to output a response.", empty_result
     failed = rpc("start", sessionID=parent, target={"type": "custom", "instructions": "Fixture model failure"})
-    assert wait_review(parent, failed)["turn"]["status"] == "failed"
+    failed_result = wait_review(parent, failed)
+    assert failed_result["turn"]["status"] == "failed"
+    assert failed_result["text"] == "Reviewer failed to output a response.", failed_result
     WAITING.clear()
     RELEASE.clear()
     missing = rpc("start", sessionID=parent, target={"type": "custom", "instructions": "Fixture missing reviewer"})
@@ -310,8 +329,32 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider) as mock:
     (REPO / "untracked.txt").write_text("untracked\n")
     (REPO / "AGENTS.md").write_text("Fixture project instructions.\n")
     (REPO / ".env").write_text("REVIEW_PRIVATE_FIXTURE=unused\n")
+    extra_plugin = FIXTURE / "extra-tool"
+    extra_plugin.mkdir()
+    (extra_plugin / "package.json").write_text(json.dumps(
+        {"name": "fixture-extra-tool", "type": "module", "exports": {".": "./index.js"}}))
+    (extra_plugin / "index.js").write_text("""export default {
+  id: "fixture-extra-tool",
+  async setup(ctx) {
+    await ctx.tool.transform((editor) => {
+      editor.add({
+        name: "fixture_lookup",
+        description: "Return a fixed fixture value.",
+        input: { type: "object", properties: {}, additionalProperties: false },
+        options: { codemode: false },
+        execute: async () => ({ content: "FIXTURE_EXTRA_VALUE" }),
+      });
+    });
+  },
+};
+""")
     config = {
-        "plugins": [{"package": str(ROOT), "options": {"review_model": "fixture/reviewer"}}],
+        "plugins": [
+            {"package": str(ROOT), "options": {"review_model": "fixture/reviewer", "review_tools": ["fixture_lookup"]}},
+            {"package": str(extra_plugin)},
+        ],
+        "default_agent": "fixture-parent",
+        "agents": {"fixture-parent": {"permissions": [{"action": "fixture_lookup", "resource": "*", "effect": "allow"}]}},
         "model": "fixture/parent",
         "providers": {
             "fixture": {

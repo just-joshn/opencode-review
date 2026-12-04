@@ -436,28 +436,52 @@ export function fakeServerHost(config: FakeOptions) {
     },
   });
 
+  interface Failure {
+    readonly type: string;
+    readonly message: string;
+  }
+  const failed = (result: object): result is Failure =>
+    "type" in result && "message" in result;
+
   function rpc() {
     if (!handlers)
       throw new Error("The plugin did not register the Review RPC");
     const registered = handlers;
+    const succeeded = <Result extends object>(
+      result: Result,
+    ): result is Exclude<Result, Failure> => {
+      if (failed(result)) throw new RpcFailure(result.type, result.message);
+      return true;
+    };
+    const settle = <Result extends object>(result: Result) => {
+      if (succeeded(result)) return result;
+      throw new Error("A failed call must throw");
+    };
     return {
       async start(
         input: Parameters<Handlers["start"]>[0],
         signal?: AbortSignal,
       ) {
-        const result = await registered.start(input, callContext(signal));
-        if (!("delegateSessionID" in result))
-          throw new Error("start returned an error value");
-        return result;
+        return settle(await registered.start(input, callContext(signal)));
       },
-      wait: (input: Parameters<Handlers["wait"]>[0]) =>
-        registered.wait(input, callContext()),
-      cancel: (input: Parameters<Handlers["cancel"]>[0]) =>
-        registered.cancel(input, callContext()),
-      status: (input: Parameters<Handlers["status"]>[0]) =>
-        registered.status(input, callContext()),
-      targets: (input: Parameters<Handlers["targets"]>[0]) =>
-        registered.targets(input, callContext()),
+      async wait(input: Parameters<Handlers["wait"]>[0]) {
+        return settle(await registered.wait(input, callContext()));
+      },
+      async cancel(input: Parameters<Handlers["cancel"]>[0]) {
+        return settle(await registered.cancel(input, callContext()));
+      },
+      async status(input: Parameters<Handlers["status"]>[0]) {
+        return settle(await registered.status(input, callContext()));
+      },
+      async targets(input: Parameters<Handlers["targets"]>[0]) {
+        return settle(await registered.targets(input, callContext()));
+      },
+      async progress(
+        input: Parameters<Handlers["progress"]>[0],
+        signal?: AbortSignal,
+      ) {
+        return settle(await registered.progress(input, callContext(signal)));
+      },
     };
   }
 

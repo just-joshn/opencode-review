@@ -102,10 +102,14 @@ async function boot(
   return { ...repo, fake, rpc: fake.rpc(), cleanup };
 }
 
-function failure(promise: Promise<unknown>, message: RegExp) {
+function failure(
+  promise: Promise<unknown>,
+  message: RegExp,
+  type: "invalid_request" | "internal" = "invalid_request",
+) {
   return rejects(promise, (error: unknown) => {
     ok(error instanceof RpcFailure, String(error));
-    equal(error.type, "invalid_request");
+    equal(error.type, type);
     match(error.message, message);
     return true;
   });
@@ -276,10 +280,18 @@ await test("a started review runs in an archived child session and stores its re
   deepEqual(fake.prompts, [
     { sessionID: "ses_child_1", id: run.turn.id, text: "Check output" },
   ]);
-  deepEqual(fake.emitted, [{ name: "entered", data: run }]);
-  deepEqual(fake.storage.get("active/ses_parent"), run);
+  const recorded = { ...run, turn: { id: run.turn.id, status: "inProgress" } };
+  deepEqual(run.turn.items, [
+    {
+      type: "userMessage",
+      id: run.turn.id,
+      content: [{ type: "text", text: "Check output" }],
+    },
+  ]);
+  deepEqual(fake.emitted, [{ name: "entered", data: recorded }]);
+  deepEqual(fake.storage.get("active/ses_parent"), recorded);
   const pending = await rpc.status({ sessionID: "ses_parent" });
-  deepEqual(pending, { active: run, latest: null });
+  deepEqual(pending, { active: recorded, latest: null });
 
   fake.finish("ses_child_1", "succeeded", reply);
   const report = await rpc.wait({
@@ -492,6 +504,7 @@ await test("a configured review model must be enabled and offer the requested va
   await failure(
     missing.rpc.start({ sessionID: "ses_parent", target: custom }),
     /Review model is unavailable: fixture\/absent/,
+    "internal",
   );
   const disabled = await boot(t, {
     options: { review_model: "fixture/off" },
@@ -500,6 +513,7 @@ await test("a configured review model must be enabled and offer the requested va
   await failure(
     disabled.rpc.start({ sessionID: "ses_parent", target: custom }),
     /Review model is unavailable: fixture\/off/,
+    "internal",
   );
   const variant = await boot(t, {
     options: { review_model: "fixture/reviewer#ultra" },
@@ -508,11 +522,12 @@ await test("a configured review model must be enabled and offer the requested va
   await failure(
     variant.rpc.start({ sessionID: "ses_parent", target: custom }),
     /Review model variant is unavailable: fixture\/reviewer#ultra/,
+    "internal",
   );
   equal(variant.fake.created.length, 0);
 });
 
-await test("start refuses invalid targets, busy parents, other locations and aborted requests", async (t) => {
+await test("start refuses invalid targets, other locations and unknown sessions", async (t) => {
   const { fake, rpc } = await boot(t);
   await failure(
     rpc.start({
@@ -521,11 +536,6 @@ await test("start refuses invalid targets, busy parents, other locations and abo
     }),
     /branch must not be empty/,
   );
-  fake.addSession({ id: "ses_busy", busy: 20, idle: 10 });
-  await failure(
-    rpc.start({ sessionID: "ses_busy", target: custom }),
-    /Wait for the current turn to finish/,
-  );
   fake.addSession({ id: "ses_elsewhere", directory: "/somewhere/else" });
   await failure(
     rpc.start({ sessionID: "ses_elsewhere", target: custom }),
@@ -533,32 +543,51 @@ await test("start refuses invalid targets, busy parents, other locations and abo
   );
   await failure(
     rpc.start({ sessionID: "ses_unknown", target: custom }),
-    /not found/,
+    /session not found: ses_unknown/,
   );
   const aborted = AbortSignal.abort(new Error("The request was cancelled"));
   await failure(
     rpc.start({ sessionID: "ses_parent", target: custom }, aborted),
-    /cancelled/,
+    /failed to start review: The request was cancelled/,
+    "internal",
   );
   equal(fake.created.length, 0);
-  fake.addSession({ id: "ses_idle", busy: 10, idle: 20 });
-  const run = await rpc.start({ sessionID: "ses_idle", target: custom });
-  fake.finish(run.delegateSessionID, "succeeded", reply);
-  await rpc.wait({ sessionID: "ses_idle", turnID: run.turn.id });
 });
 
-await test("a second review is refused while the first one is running", async (t) => {
+await test("start interrupts a busy parent turn and waits for it to go idle", async (t) => {
+  const { fake, rpc } = await boot(t);
+  fake.addSession({ id: "ses_busy", busy: 20, idle: 10 });
+  const run = await rpc.start({ sessionID: "ses_busy", target: custom });
+  deepEqual(fake.interrupts, [{ sessionID: "ses_busy", resume: false }]);
+  deepEqual(fake.control.waitCalls.slice(0, 1), ["ses_busy"]);
+  equal(fake.created.length, 1);
+  fake.addSession({ id: "ses_idle", busy: 10, idle: 20 });
+  const idle = await rpc.start({ sessionID: "ses_idle", target: custom });
+  equal(fake.interrupts.length, 1);
+  fake.finish(run.delegateSessionID, "succeeded", reply);
+  fake.finish(idle.delegateSessionID, "succeeded", reply);
+  await rpc.wait({ sessionID: "ses_busy", turnID: run.turn.id });
+  await rpc.wait({ sessionID: "ses_idle", turnID: idle.turn.id });
+});
+
+await test("a new review replaces the running one, which ends as interrupted", async (t) => {
   const { fake, rpc } = await boot(t);
   const run = await rpc.start({ sessionID: "ses_parent", target: custom });
-  await failure(
-    rpc.start({ sessionID: "ses_parent", target: custom }),
-    /'\/review' is unavailable while code review is running\./,
-  );
-  equal(fake.created.length, 1);
-  fake.finish(run.delegateSessionID, "succeeded", reply);
-  await rpc.wait({ sessionID: "ses_parent", turnID: run.turn.id });
   const next = await rpc.start({ sessionID: "ses_parent", target: custom });
   notEqual(next.turn.id, run.turn.id);
+  equal(fake.created.length, 2);
+  deepEqual(fake.interrupts, [
+    { sessionID: run.delegateSessionID, resume: false },
+  ]);
+  const replaced = await rpc.wait({
+    sessionID: "ses_parent",
+    turnID: run.turn.id,
+  });
+  equal(replaced.turn.status, "interrupted");
+  equal(
+    (await rpc.status({ sessionID: "ses_parent" })).active?.delegateSessionID,
+    next.delegateSessionID,
+  );
   fake.finish(next.delegateSessionID, "succeeded", reply);
   await rpc.wait({ sessionID: "ses_parent", turnID: next.turn.id });
 });
@@ -590,24 +619,22 @@ await test("a reviewer that cannot start ends as an interrupted review", async (
   await rpc.wait({ sessionID: "ses_parent", turnID: next.turn.id });
 });
 
-await test("while a review is starting the session refuses new work", async (t) => {
+await test("while a review is starting, other starts queue behind it and replace it", async (t) => {
   const { fake, rpc } = await boot(t);
   let open: () => void = () => undefined;
   fake.control.gate = new Promise<void>((resolve) => {
     open = resolve;
   });
-  const starting = rpc.start({ sessionID: "ses_parent", target: custom });
+  const first = rpc.start({ sessionID: "ses_parent", target: custom });
   await rejects(
     fake.hooks.prompt("ses_parent"),
     /Steer messages aren't supported/,
   );
+  const second = rpc.start({ sessionID: "ses_parent", target: custom });
   await failure(
-    rpc.start({ sessionID: "ses_parent", target: custom }),
-    /unavailable while code review is running/,
+    rpc.cancel({ sessionID: "ses_parent" }),
+    /no active turn to interrupt/,
   );
-  deepEqual(await rpc.cancel({ sessionID: "ses_parent" }), {
-    interrupted: false,
-  });
   deepEqual(await rpc.status({ sessionID: "ses_parent" }), {
     active: null,
     latest: null,
@@ -623,9 +650,16 @@ await test("while a review is starting the session refuses new work", async (t) 
     /unavailable while code review is running/,
   );
   open();
-  const run = await starting;
-  fake.finish(run.delegateSessionID, "succeeded", reply);
-  await rpc.wait({ sessionID: "ses_parent", turnID: run.turn.id });
+  const run = await first;
+  const replacement = await second;
+  equal(fake.created.length, 2);
+  equal(
+    (await rpc.wait({ sessionID: "ses_parent", turnID: run.turn.id })).turn
+      .status,
+    "interrupted",
+  );
+  fake.finish(replacement.delegateSessionID, "succeeded", reply);
+  await rpc.wait({ sessionID: "ses_parent", turnID: replacement.turn.id });
 });
 
 await test("steering a session during a review is refused until the review ends", async (t) => {
@@ -644,13 +678,16 @@ await test("steering a session during a review is refused until the review ends"
 
 await test("cancel interrupts the reviewer and reports an interrupted review", async (t) => {
   const { fake, rpc } = await boot(t);
-  deepEqual(await rpc.cancel({ sessionID: "ses_parent" }), {
-    interrupted: false,
-  });
+  await failure(
+    rpc.cancel({ sessionID: "ses_parent" }),
+    /^no active turn to interrupt$/,
+  );
   const run = await rpc.start({ sessionID: "ses_parent", target: custom });
-  deepEqual(
-    await rpc.cancel({ sessionID: "ses_parent", delegateSessionID: "ses_x" }),
-    { interrupted: false },
+  await failure(
+    rpc.cancel({ sessionID: "ses_parent", delegateSessionID: "ses_x" }),
+    new RegExp(
+      `^expected active turn id ${run.delegateSessionID} but found ses_x$`,
+    ),
   );
   deepEqual(fake.interrupts, []);
   deepEqual(
@@ -672,7 +709,33 @@ await test("cancel interrupts the reviewer and reports an interrupted review", a
   equal(report.review, "Reviewer failed to output a response.");
   match(report.text, /Review was interrupted/);
   deepEqual(fake.storage.get("latest/ses_parent"), report);
-  await rejects(rpc.cancel({ sessionID: "ses_unknown" }), /not found/);
+});
+
+await test("every method reports an unknown session as an invalid request", async (t) => {
+  const { rpc } = await boot(t);
+  const missing = /^session not found: ses_unknown$/;
+  await failure(rpc.cancel({ sessionID: "ses_unknown" }), missing);
+  await failure(rpc.status({ sessionID: "ses_unknown" }), missing);
+  await failure(
+    rpc.wait({ sessionID: "ses_unknown", turnID: "msg_x" }),
+    missing,
+  );
+  await failure(
+    rpc.targets({ sessionID: "ses_unknown", kind: "branch" }),
+    missing,
+  );
+  await failure(
+    rpc.progress({ sessionID: "ses_unknown", turnID: "msg_x" }),
+    missing,
+  );
+  await failure(
+    rpc.start({ sessionID: "ses_unknown", target: custom }),
+    missing,
+  );
+  await failure(
+    rpc.wait({ sessionID: "ses_parent", turnID: "msg_x" }),
+    /^Review not found$/,
+  );
 });
 
 await test("a failed or silent reviewer is reported as such", async (t) => {
@@ -856,57 +919,185 @@ await test("reviewer tool activity is published for the running review only", as
     fake.emitted
       .filter((event) => event.name === "activity")
       .map((event) => event.data);
+  const delegate = run.delegateSessionID;
+  const named = (sessionID: string, id: string, name: string) => {
+    fake.push({
+      type: "session.tool.input.started",
+      data: { sessionID, id, name },
+    });
+  };
+  named("ses_unrelated", "call_0", "read");
+  named(delegate, "call_1", "grep");
   fake.push({
-    type: "session.tool.input.started",
-    data: { sessionID: "ses_unrelated", id: "call_0", name: "read" },
-  });
-  fake.push({
-    type: "session.tool.input.started",
-    data: { sessionID: run.delegateSessionID, id: "call_1", name: "grep" },
+    type: "session.tool.called",
+    data: { sessionID: delegate, id: "call_1", input: { pattern: "x" } },
   });
   fake.push({
     type: "session.tool.success",
-    data: { sessionID: run.delegateSessionID, id: "call_1" },
+    data: {
+      sessionID: delegate,
+      id: "call_1",
+      content: [{ type: "text", text: "a.ts:1" }],
+    },
   });
+  named(delegate, "call_2", "read");
   fake.push({
-    type: "session.tool.input.started",
-    data: { sessionID: run.delegateSessionID, id: "call_2", name: "read" },
+    type: "session.tool.called",
+    data: { sessionID: delegate, id: "call_2", input: { path: "/x" } },
   });
   fake.push({
     type: "session.tool.failed",
-    data: { sessionID: run.delegateSessionID, id: "call_2" },
+    data: { sessionID: delegate, id: "call_2", error: { message: "no file" } },
   });
   fake.push({
     type: "session.tool.success",
-    data: { sessionID: run.delegateSessionID, id: "call_unknown" },
+    data: { sessionID: delegate, id: "call_unknown" },
   });
   await until(() => activity().length >= 4, "the activity events");
+  const base = { sessionID: "ses_parent", turnID: run.turn.id };
   deepEqual(activity(), [
     {
-      sessionID: "ses_parent",
-      turnID: run.turn.id,
+      ...base,
+      callID: "call_1",
       tool: "grep",
       state: "started",
+      input: { pattern: "x" },
     },
     {
-      sessionID: "ses_parent",
-      turnID: run.turn.id,
+      ...base,
+      callID: "call_1",
       tool: "grep",
       state: "completed",
+      input: { pattern: "x" },
     },
     {
-      sessionID: "ses_parent",
-      turnID: run.turn.id,
+      ...base,
+      callID: "call_2",
       tool: "read",
       state: "started",
+      input: { path: "/x" },
     },
     {
-      sessionID: "ses_parent",
-      turnID: run.turn.id,
+      ...base,
+      callID: "call_2",
       tool: "read",
       state: "failed",
+      input: { path: "/x" },
     },
   ]);
+  const progress = await rpc.progress({
+    sessionID: "ses_parent",
+    turnID: run.turn.id,
+  });
+  deepEqual(
+    progress.events.map(({ seq, callID, tool, state }) => ({
+      seq,
+      callID,
+      tool,
+      state,
+    })),
+    [
+      { seq: 1, callID: "call_1", tool: "grep", state: "started" },
+      { seq: 2, callID: "call_1", tool: "grep", state: "completed" },
+      { seq: 3, callID: "call_2", tool: "read", state: "started" },
+      { seq: 4, callID: "call_2", tool: "read", state: "failed" },
+    ],
+  );
+  const completed = progress.events[1];
+  const failed = progress.events[3];
+  ok(completed && failed);
+  equal(completed.output, "a.ts:1");
+  deepEqual(completed.input, { pattern: "x" });
+  equal(failed.error, "no file");
+  ok(typeof completed.endedAt === "number");
+  equal(progress.cursor, 4);
+  equal(progress.done, false);
+  fake.finish(run.delegateSessionID, "succeeded", reply);
+  await rpc.wait({ sessionID: "ses_parent", turnID: run.turn.id });
+});
+
+await test("progress long-polls from a cursor until the review exits", async (t) => {
+  const { fake, rpc } = await boot(t);
+  const run = await rpc.start({ sessionID: "ses_parent", target: custom });
+  const waiting = rpc.progress({
+    sessionID: "ses_parent",
+    turnID: run.turn.id,
+    after: 0,
+  });
+  fake.push({
+    type: "session.tool.input.started",
+    data: { sessionID: run.delegateSessionID, id: "call_1", name: "shell" },
+  });
+  fake.push({
+    type: "session.tool.called",
+    data: {
+      sessionID: run.delegateSessionID,
+      id: "call_1",
+      input: { command: "git status" },
+    },
+  });
+  const first = await waiting;
+  equal(first.events.length, 1);
+  equal(first.events[0]?.state, "started");
+  equal(first.done, false);
+  const next = rpc.progress({
+    sessionID: "ses_parent",
+    turnID: run.turn.id,
+    after: first.cursor,
+  });
+  fake.finish(run.delegateSessionID, "succeeded", reply);
+  deepEqual(await next, { events: [], cursor: first.cursor, done: true });
+  await rpc.wait({ sessionID: "ses_parent", turnID: run.turn.id });
+  const after = await rpc.progress({
+    sessionID: "ses_parent",
+    turnID: run.turn.id,
+    after: 0,
+  });
+  equal(after.done, true);
+  equal(after.events.length, 1);
+  await failure(
+    rpc.progress({ sessionID: "ses_parent", turnID: "msg_unknown" }),
+    /Review not found/,
+  );
+  await failure(
+    rpc.progress({ sessionID: "ses_missing", turnID: run.turn.id }),
+    /session not found: ses_missing/,
+  );
+});
+
+await test("progress ends the poll when the caller gives up and keeps a bounded log", async (t) => {
+  const { fake, rpc } = await boot(t);
+  const run = await rpc.start({ sessionID: "ses_parent", target: custom });
+  const controller = new AbortController();
+  const waiting = rpc.progress(
+    { sessionID: "ses_parent", turnID: run.turn.id },
+    controller.signal,
+  );
+  controller.abort();
+  deepEqual(await waiting, { events: [], cursor: 0, done: false });
+  for (let index = 0; index < 1100; index += 1) {
+    const id = `call_${String(index)}`;
+    fake.push({
+      type: "session.tool.input.started",
+      data: { sessionID: run.delegateSessionID, id, name: "read" },
+    });
+    fake.push({
+      type: "session.tool.called",
+      data: { sessionID: run.delegateSessionID, id, input: {} },
+    });
+  }
+  await until(
+    () =>
+      fake.emitted.filter((event) => event.name === "activity").length >= 1100,
+    "the activity events",
+  );
+  const log = await rpc.progress({
+    sessionID: "ses_parent",
+    turnID: run.turn.id,
+  });
+  equal(log.events.length, 1000);
+  equal(log.cursor, 1100);
+  equal(log.events[0]?.seq, 101);
   fake.finish(run.delegateSessionID, "succeeded", reply);
   await rpc.wait({ sessionID: "ses_parent", turnID: run.turn.id });
 });
@@ -1177,7 +1368,10 @@ await test("stopping the plugin leaves a running review recoverable and silent",
   ok(fake.subscriptions.every((signal) => signal.aborted));
   for (let tick = 0; tick < 20; tick += 1)
     await new Promise((resolve) => setImmediate(resolve));
-  deepEqual(fake.storage.get("active/ses_parent"), run);
+  deepEqual(fake.storage.get("active/ses_parent"), {
+    ...run,
+    turn: { id: run.turn.id, status: "inProgress" },
+  });
   equal(logged.mock.callCount(), 0);
   equal(
     fake.emitted.some((event) => event.name === "exited"),

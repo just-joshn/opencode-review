@@ -8,10 +8,20 @@ const lookup = sessionInput.extend({
   reviewThreadId: z.string().optional(),
 });
 
+const turnItem = z.object({
+  type: z.literal("userMessage"),
+  id: z.string(),
+  content: z.array(z.object({ type: z.literal("text"), text: z.string() })),
+});
+
 export const started = sessionInput.extend({
   reviewThreadId: z.string(),
   delegateSessionID: z.string(),
-  turn: z.object({ id: z.string(), status: z.literal("inProgress") }),
+  turn: z.object({
+    id: z.string(),
+    status: z.literal("inProgress"),
+    items: z.array(turnItem).optional(),
+  }),
   target: reviewTarget,
   user_facing_hint: z.string(),
   directory: z.string().optional(),
@@ -40,11 +50,32 @@ const model = z.object({
 export const startInput = sessionInput.extend({
   target: reviewTarget,
   user_facing_hint: z.string().nullish(),
-  delivery: z.literal("inline").nullish(),
+  delivery: z
+    .literal("inline", {
+      error: (issue) =>
+        `unknown variant \`${String(issue.input)}\`, expected \`inline\``,
+    })
+    .nullish(),
   model: model.optional(),
   ephemeral: z.boolean().optional(),
 });
 export type StartInput = z.infer<typeof startInput>;
+
+const reviewItem = z.object({
+  seq: z.number().int(),
+  callID: z.string(),
+  tool: z.string(),
+  state: z.enum(["started", "completed", "failed"]),
+  input: z.record(z.string(), z.unknown()),
+  output: z.string().optional(),
+  error: z.string().optional(),
+  metadata: z.record(z.string(), z.unknown()).optional(),
+  startedAt: z.number(),
+  endedAt: z.number().optional(),
+});
+export type ReviewItem = z.infer<typeof reviewItem>;
+
+const invalid = { invalid_request: z.object({}).strict() };
 
 export const Review = Rpc.define({
   id: "review",
@@ -52,12 +83,13 @@ export const Review = Rpc.define({
     start: {
       input: startInput,
       output: started,
-      errors: { invalid_request: z.object({}).strict() },
+      errors: { ...invalid, internal: z.object({}).strict() },
     },
-    wait: { input: lookup, output: exited },
+    wait: { input: lookup, output: exited, errors: invalid },
     cancel: {
       input: sessionInput.extend({ delegateSessionID: z.string().optional() }),
       output: z.object({ interrupted: z.boolean() }),
+      errors: invalid,
     },
     status: {
       input: sessionInput,
@@ -65,6 +97,7 @@ export const Review = Rpc.define({
         active: started.nullable(),
         latest: exited.nullable(),
       }),
+      errors: invalid,
     },
     targets: {
       input: z.object({
@@ -76,6 +109,19 @@ export const Review = Rpc.define({
         branches: z.array(z.string()),
         commits: z.array(z.object({ sha: z.string(), title: z.string() })),
       }),
+      errors: invalid,
+    },
+    progress: {
+      input: sessionInput.extend({
+        turnID: z.string(),
+        after: z.number().int().nonnegative().optional(),
+      }),
+      output: z.object({
+        events: z.array(reviewItem),
+        cursor: z.number().int(),
+        done: z.boolean(),
+      }),
+      errors: invalid,
     },
   },
   events: {
@@ -85,8 +131,10 @@ export const Review = Rpc.define({
     activity: {
       schema: sessionInput.extend({
         turnID: z.string(),
+        callID: z.string(),
         tool: z.string(),
         state: z.string(),
+        input: z.record(z.string(), z.unknown()),
       }),
     },
   },

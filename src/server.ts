@@ -21,6 +21,7 @@ import {
   Review,
   started,
   type Exited,
+  type ReviewItem,
   type Started,
   type StartInput,
 } from "./rpc.js";
@@ -105,6 +106,14 @@ interface CommandInput {
   readonly prompt: { readonly text: string };
   readonly delivery: "steer" | "queue";
 }
+interface ToolOutcome {
+  readonly sessionID: string;
+  readonly id: string;
+  readonly content?:
+    | readonly { readonly type: string; readonly text?: string | undefined }[]
+    | undefined;
+  readonly metadata?: Readonly<Record<string, unknown>> | undefined;
+}
 type HostEvent =
   | { readonly type: "session.deleted"; readonly data: { sessionID: string } }
   | {
@@ -112,8 +121,17 @@ type HostEvent =
       readonly data: { sessionID: string; id: string; name: string };
     }
   | {
-      readonly type: "session.tool.success" | "session.tool.failed";
-      readonly data: { sessionID: string; id: string };
+      readonly type: "session.tool.called";
+      readonly data: {
+        sessionID: string;
+        id: string;
+        input: Readonly<Record<string, unknown>>;
+      };
+    }
+  | { readonly type: "session.tool.success"; readonly data: ToolOutcome }
+  | {
+      readonly type: "session.tool.failed";
+      readonly data: ToolOutcome & { readonly error: { message: string } };
     };
 /** The part of the OpenCode plugin context that this plugin uses. */
 export interface Host {
@@ -163,6 +181,7 @@ export interface Host {
     readonly subscribe: (options: {
       readonly types: readonly [
         "session.tool.input.started",
+        "session.tool.called",
         "session.tool.success",
         "session.tool.failed",
         "session.deleted",
@@ -280,14 +299,37 @@ const isMissingSession = (error: unknown) =>
   "_tag" in error &&
   error._tag === "Session.NotFoundError";
 
+class RequestError extends Error {}
+
+interface RunLog {
+  readonly items: ReviewItem[];
+  readonly current: Map<string, ReviewItem>;
+  readonly names: Map<string, string>;
+  readonly wake: Set<() => void>;
+  last: number;
+  done: boolean;
+}
+
+const maxLogItems = 1000;
+const logRetentionMs = 600_000;
+const pollLimitMs = 20_000;
+
+function outputText(outcome: ToolOutcome) {
+  const parts = (outcome.content ?? []).flatMap((part) =>
+    part.type === "text" && part.text !== undefined ? [part.text] : [],
+  );
+  return parts.length === 0 ? undefined : parts.join("\n");
+}
+
 export async function setup(ctx: Host) {
   const lifecycle = new AbortController();
-  const starting = new Set<string>();
+  const starting = new Map<string, number>();
   const waiting = new Map<string, Promise<Exited>>();
   const delegates = new Map<string, Started>();
   const ephemeral = new Map<string, Exited>();
   const startFailures = new Map<string, string>();
-  const calls = new Map<string, Map<string, string>>();
+  const logs = new Map<string, RunLog>();
+  const chains = new Map<string, Promise<void>>();
   const configuredModel: unknown = ctx.options["review_model"];
   const [, providerID, id, explicitVariant] =
     typeof configuredModel === "string"
@@ -302,11 +344,55 @@ export async function setup(ctx: Host) {
     );
   }
   async function parentInfo(sessionID: string) {
-    const parent = await ctx.session.get({ sessionID });
+    const parent = await ctx.session
+      .get({ sessionID })
+      .catch((error: unknown) => {
+        if (isMissingSession(error))
+          throw new RequestError(`session not found: ${sessionID}`);
+        throw error;
+      });
     if (parent.location.directory !== ctx.location.directory) {
-      throw new Error("Use the parent session's location for /review");
+      throw new RequestError("Use the parent session's location for /review");
     }
     return parent;
+  }
+
+  function logFor(run: Started) {
+    const existing = logs.get(run.turn.id);
+    if (existing) return existing;
+    const log: RunLog = {
+      items: [],
+      current: new Map(),
+      names: new Map(),
+      wake: new Set(),
+      last: 0,
+      done: false,
+    };
+    logs.set(run.turn.id, log);
+    return log;
+  }
+
+  function notify(log: RunLog) {
+    const waiters = [...log.wake];
+    log.wake.clear();
+    for (const wake of waiters) wake();
+  }
+
+  function record(log: RunLog, item: Omit<ReviewItem, "seq">) {
+    log.last += 1;
+    const next = { ...item, seq: log.last };
+    log.items.push(next);
+    if (log.items.length > maxLogItems)
+      log.items.splice(0, log.items.length - maxLogItems);
+    notify(log);
+    return next;
+  }
+
+  function closeLog(run: Started) {
+    const log = logFor(run);
+    log.done = true;
+    notify(log);
+    setTimeout(() => logs.delete(run.turn.id), logRetentionMs).unref();
   }
 
   async function selectedModel(
@@ -427,7 +513,6 @@ export async function setup(ctx: Host) {
 
   async function release(run: Started) {
     delegates.delete(run.delegateSessionID);
-    calls.delete(run.delegateSessionID);
     if ((await readActive(run.sessionID))?.turn.id === run.turn.id) {
       await ctx.storage.remove(activeKey(run.sessionID));
     }
@@ -551,7 +636,10 @@ export async function setup(ctx: Host) {
         if (!lifecycle.signal.aborted) await release(run);
         throw error;
       })
-      .finally(() => waiting.delete(run.delegateSessionID));
+      .finally(() => {
+        waiting.delete(run.delegateSessionID);
+        closeLog(run);
+      });
     waiting.set(run.delegateSessionID, pending);
     return pending;
   }
@@ -563,96 +651,130 @@ export async function setup(ctx: Host) {
     });
   }
 
-  async function start(
+  async function cancelReview(run: Started) {
+    await ctx.session
+      .interrupt({ sessionID: run.delegateSessionID, resume: false })
+      .catch((error: unknown) => {
+        if (!isMissingSession(error)) throw error;
+      });
+    await watch(run);
+  }
+
+  async function replaceWork(sessionID: string, signal?: AbortSignal) {
+    const active = await readActive(sessionID);
+    if (active) await cancelReview(active);
+    const parent = await parentInfo(sessionID);
+    if ((parent.time.busy ?? 0) > (parent.time.idle ?? 0)) {
+      await ctx.session.interrupt({ sessionID, resume: false });
+      await ctx.session.wait({ sessionID }, signal ? { signal } : undefined);
+    }
+  }
+
+  function start(input: StartInput, signal?: AbortSignal): Promise<Started> {
+    const { sessionID } = input;
+    starting.set(sessionID, (starting.get(sessionID) ?? 0) + 1);
+    const turn = (chains.get(sessionID) ?? Promise.resolve())
+      .then(() => admit(input, signal))
+      .finally(() => {
+        const left = (starting.get(sessionID) ?? 1) - 1;
+        if (left > 0) starting.set(sessionID, left);
+        else starting.delete(sessionID);
+      });
+    const settled: Promise<void> = turn
+      .then(
+        () => undefined,
+        () => undefined,
+      )
+      .then(() => {
+        if (chains.get(sessionID) === settled) chains.delete(sessionID);
+      });
+    chains.set(sessionID, settled);
+    return turn;
+  }
+
+  async function admit(
     input: StartInput,
     signal?: AbortSignal,
   ): Promise<Started> {
     const { sessionID } = input;
-    const target = normalizeTarget(input.target);
-    if (starting.has(sessionID)) throw new Error(runningError);
-    starting.add(sessionID);
-    try {
-      const active = await readActive(sessionID);
-      if (active) {
-        watchInBackground(active);
-        throw new Error(runningError);
-      }
-      const parent = await parentInfo(sessionID);
-      if ((parent.time.busy ?? 0) > (parent.time.idle ?? 0)) {
-        throw new Error(
-          "Wait for the current turn to finish before starting /review.",
-        );
-      }
-      const sha =
-        target.type === "baseBranch"
-          ? await mergeBase(parent.location.directory, target.branch, signal)
-          : undefined;
-      const label = input.user_facing_hint ?? targetHint(target);
-      const [model, instructions, agent] = await Promise.all([
-        selectedModel(parent, input.model),
-        ctx.session.instructions.entry.list({ sessionID }),
-        parentAgent(parent),
-      ]);
-      signal?.throwIfAborted();
-      ephemeral.delete(sessionID);
-      const child = await ctx.session.create({
-        title: `Code review: ${label}`,
-        location: parent.location,
-        agent: reviewer,
-        model,
-        permissions: [
-          ...(agent?.permissions ?? []),
-          ...(parent.permissions ?? []),
-          ...exclusionRules,
-        ],
-        metadata: { source: reviewer, reviewParentID: sessionID },
-      });
-      const run: Started = {
-        sessionID,
-        turn: { id: messageID(), status: "inProgress" },
-        reviewThreadId: sessionID,
-        delegateSessionID: child.id,
-        target,
-        user_facing_hint: label,
-        directory: parent.location.directory,
-        ...(input.ephemeral === true ? { ephemeral: true } : {}),
-      };
+    const target = (() => {
       try {
-        await ctx.session.update({ sessionID: child.id, archived: true });
-        for (const entry of instructions) {
-          await ctx.session.instructions.entry.put({
-            sessionID: child.id,
-            ...entry,
-          });
-        }
-        await ctx.storage.set(activeKey(sessionID), json.parse(run));
-        delegates.set(child.id, run);
+        return normalizeTarget(input.target);
       } catch (error) {
-        await release(run);
-        await ctx.session.remove({ sessionID: child.id });
-        throw error;
-      }
-      try {
-        await ctx.session.prompt({
-          sessionID: child.id,
-          id: run.turn.id,
-          text: targetPrompt(target, sha),
-        });
-      } catch (error) {
-        startFailures.set(
-          child.id,
+        throw new RequestError(
           error instanceof Error ? error.message : String(error),
         );
       }
-      try {
-        await registration.events.emit("entered", run);
-      } finally {
-        watchInBackground(run);
+    })();
+    await replaceWork(sessionID, signal);
+    const parent = await parentInfo(sessionID);
+    const sha =
+      target.type === "baseBranch"
+        ? await mergeBase(parent.location.directory, target.branch, signal)
+        : undefined;
+    const label = input.user_facing_hint ?? targetHint(target);
+    const [model, instructions, agent] = await Promise.all([
+      selectedModel(parent, input.model),
+      ctx.session.instructions.entry.list({ sessionID }),
+      parentAgent(parent),
+    ]);
+    signal?.throwIfAborted();
+    ephemeral.delete(sessionID);
+    const child = await ctx.session.create({
+      title: `Code review: ${label}`,
+      location: parent.location,
+      agent: reviewer,
+      model,
+      permissions: [
+        ...(agent?.permissions ?? []),
+        ...(parent.permissions ?? []),
+        ...exclusionRules,
+      ],
+      metadata: { source: reviewer, reviewParentID: sessionID },
+    });
+    const run: Started = {
+      sessionID,
+      turn: { id: messageID(), status: "inProgress" },
+      reviewThreadId: sessionID,
+      delegateSessionID: child.id,
+      target,
+      user_facing_hint: label,
+      directory: parent.location.directory,
+      ...(input.ephemeral === true ? { ephemeral: true } : {}),
+    };
+    try {
+      await ctx.session.update({ sessionID: child.id, archived: true });
+      for (const entry of instructions) {
+        await ctx.session.instructions.entry.put({
+          sessionID: child.id,
+          ...entry,
+        });
       }
-      return run;
-    } finally {
-      starting.delete(sessionID);
+      await ctx.storage.set(activeKey(sessionID), json.parse(run));
+      delegates.set(child.id, run);
+    } catch (error) {
+      await release(run);
+      await ctx.session.remove({ sessionID: child.id });
+      throw error;
     }
+    try {
+      await ctx.session.prompt({
+        sessionID: child.id,
+        id: run.turn.id,
+        text: targetPrompt(target, sha),
+      });
+    } catch (error) {
+      startFailures.set(
+        child.id,
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+    try {
+      await registration.events.emit("entered", run);
+    } finally {
+      watchInBackground(run);
+    }
+    return run;
   }
 
   await ctx.agent.transform((editor) => {
@@ -687,97 +809,200 @@ export async function setup(ctx: Host) {
       throw new Error(steeringError);
     }
   });
+  async function waitForReview(
+    sessionID: string,
+    turnID: string | undefined,
+    reviewThreadId: string | undefined,
+  ) {
+    await parentInfo(sessionID);
+    const id =
+      turnID ??
+      (reviewThreadId !== sessionID ? reviewThreadId : undefined) ??
+      "";
+    const transient = ephemeral.get(sessionID);
+    if (
+      transient &&
+      (id === "" ||
+        transient.turn.id === id ||
+        transient.delegateSessionID === id)
+    )
+      return transient;
+    const exit =
+      id === "" ? undefined : asExited(await ctx.storage.get(exitKey(id)));
+    if (exit?.sessionID === sessionID) return exit;
+    const run = await readActive(sessionID);
+    if (
+      run &&
+      (id === "" || run.turn.id === id || run.delegateSessionID === id) &&
+      !starting.has(sessionID)
+    ) {
+      return watch(run);
+    }
+    const latest = await readLatest(sessionID);
+    if (latest && (id === "" || latest.turn.id === id)) return latest;
+    throw new RequestError("Review not found");
+  }
+
+  async function pollProgress(
+    sessionID: string,
+    turnID: string,
+    after: number,
+    signal: AbortSignal,
+  ) {
+    await parentInfo(sessionID);
+    const active = await readActive(sessionID);
+    const log =
+      logs.get(turnID) ??
+      (active?.turn.id === turnID ? logFor(active) : undefined);
+    if (!log) {
+      const finished =
+        ephemeral.get(sessionID)?.turn.id === turnID ||
+        asExited(await ctx.storage.get(exitKey(turnID)))?.sessionID ===
+          sessionID;
+      if (!finished) throw new RequestError("Review not found");
+      return { events: [], cursor: after, done: true };
+    }
+    const deadline = Date.now() + pollLimitMs;
+    while (
+      !log.items.some((item) => item.seq > after) &&
+      !log.done &&
+      !signal.aborted &&
+      Date.now() < deadline
+    ) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, Math.max(0, deadline - Date.now()));
+        const wake = () => {
+          clearTimeout(timer);
+          signal.removeEventListener("abort", wake);
+          log.wake.delete(wake);
+          resolve();
+        };
+        log.wake.add(wake);
+        signal.addEventListener("abort", wake, { once: true });
+      });
+    }
+    return {
+      events: log.items.filter((item) => item.seq > after),
+      cursor: Math.max(after, log.last),
+      done: log.done,
+    };
+  }
+
+  async function invalidRequest<Value, Failure>(
+    fail: (message: string) => Failure,
+    run: () => Promise<Value>,
+  ) {
+    try {
+      return await run();
+    } catch (error) {
+      if (error instanceof RequestError) return fail(error.message);
+      throw error;
+    }
+  }
+
   const registration = await ctx.rpc.register(Review, {
     async start(input, context) {
       try {
-        return await start(input, context.signal);
+        const run = await start(input, context.signal);
+        return {
+          ...run,
+          turn: {
+            ...run.turn,
+            items: [
+              {
+                type: "userMessage" as const,
+                id: run.turn.id,
+                content: [
+                  { type: "text" as const, text: run.user_facing_hint },
+                ],
+              },
+            ],
+          },
+        };
       } catch (error) {
+        if (error instanceof RequestError)
+          return context.error("invalid_request", error.message, {});
         return context.error(
-          "invalid_request",
-          error instanceof Error ? error.message : String(error),
+          "internal",
+          `failed to start review: ${error instanceof Error ? error.message : String(error)}`,
           {},
         );
       }
     },
-    async wait({ sessionID, turnID, reviewThreadId }) {
-      await parentInfo(sessionID);
-      const id =
-        turnID ??
-        (reviewThreadId !== sessionID ? reviewThreadId : undefined) ??
-        "";
-      const transient = ephemeral.get(sessionID);
-      if (
-        transient &&
-        (id === "" ||
-          transient.turn.id === id ||
-          transient.delegateSessionID === id)
-      )
-        return transient;
-      const exit =
-        id === "" ? undefined : asExited(await ctx.storage.get(exitKey(id)));
-      if (exit?.sessionID === sessionID) return exit;
-      const run = await readActive(sessionID);
-      if (
-        run &&
-        (id === "" || run.turn.id === id || run.delegateSessionID === id) &&
-        !starting.has(sessionID)
-      ) {
-        return watch(run);
-      }
-      const latest = await readLatest(sessionID);
-      if (latest && (id === "" || latest.turn.id === id)) return latest;
-      throw new Error("Review not found");
-    },
-    async cancel({ sessionID, delegateSessionID }) {
-      await parentInfo(sessionID);
-      const run = await readActive(sessionID);
-      if (
-        !run ||
-        starting.has(sessionID) ||
-        (delegateSessionID !== undefined &&
-          delegateSessionID !== "" &&
-          delegateSessionID !== run.delegateSessionID)
-      ) {
-        return { interrupted: false };
-      }
-      const result = await ctx.session.interrupt({
-        sessionID: run.delegateSessionID,
-        resume: false,
-      });
-      await watch(run);
-      return result;
-    },
-    async status({ sessionID }) {
-      await parentInfo(sessionID);
-      const active = await readActive(sessionID);
-      if (active && !starting.has(sessionID)) watchInBackground(active);
-      const latest = await readLatest(sessionID);
-      return { active: active ?? null, latest: latest ?? null };
-    },
-    async targets({ sessionID, kind }, { signal }) {
-      const location =
-        sessionID === undefined || sessionID === ""
-          ? ctx.location
-          : (await parentInfo(sessionID)).location;
-      if (kind === "commit") {
-        return {
-          currentBranch: null,
-          branches: [],
-          commits: await recentCommits(location.directory, signal),
-        };
-      }
-      const info = await ctx.vcs.get({ location }, { signal });
-      return {
-        currentBranch: info.data.branch.current ?? null,
-        branches: await localBranches(location.directory, signal),
-        commits: [],
-      };
-    },
+    wait: ({ sessionID, turnID, reviewThreadId }, context) =>
+      invalidRequest(
+        (message) => context.error("invalid_request", message, {}),
+        () => waitForReview(sessionID, turnID, reviewThreadId),
+      ),
+    cancel: ({ sessionID, delegateSessionID }, context) =>
+      invalidRequest(
+        (message) => context.error("invalid_request", message, {}),
+        async () => {
+          await parentInfo(sessionID);
+          const run = await readActive(sessionID);
+          if (!run || starting.has(sessionID))
+            throw new RequestError("no active turn to interrupt");
+          if (
+            delegateSessionID !== undefined &&
+            delegateSessionID !== "" &&
+            delegateSessionID !== run.delegateSessionID
+          ) {
+            throw new RequestError(
+              `expected active turn id ${run.delegateSessionID} but found ${delegateSessionID}`,
+            );
+          }
+          await cancelReview(run);
+          return { interrupted: true };
+        },
+      ),
+    status: ({ sessionID }, context) =>
+      invalidRequest(
+        (message) => context.error("invalid_request", message, {}),
+        async () => {
+          await parentInfo(sessionID);
+          const active = await readActive(sessionID);
+          if (active && !starting.has(sessionID)) watchInBackground(active);
+          const latest = await readLatest(sessionID);
+          return { active: active ?? null, latest: latest ?? null };
+        },
+      ),
+    targets: ({ sessionID, kind }, context) =>
+      invalidRequest(
+        (message) => context.error("invalid_request", message, {}),
+        async () => {
+          const location =
+            sessionID === undefined || sessionID === ""
+              ? ctx.location
+              : (await parentInfo(sessionID)).location;
+          if (kind === "commit") {
+            return {
+              currentBranch: null,
+              branches: [],
+              commits: await recentCommits(location.directory, context.signal),
+            };
+          }
+          const info = await ctx.vcs.get(
+            { location },
+            { signal: context.signal },
+          );
+          return {
+            currentBranch: info.data.branch.current ?? null,
+            branches: await localBranches(location.directory, context.signal),
+            commits: [],
+          };
+        },
+      ),
+    progress: ({ sessionID, turnID, after }, context) =>
+      invalidRequest(
+        (message) => context.error("invalid_request", message, {}),
+        () => pollProgress(sessionID, turnID, after ?? 0, context.signal),
+      ),
   });
   (async () => {
     for await (const event of ctx.event.subscribe({
       types: [
         "session.tool.input.started",
+        "session.tool.called",
         "session.tool.success",
         "session.tool.failed",
         "session.deleted",
@@ -790,25 +1015,53 @@ export async function setup(ctx: Host) {
       }
       const run = delegates.get(event.data.sessionID);
       if (!run) continue;
-      const tools =
-        calls.get(run.delegateSessionID) ?? new Map<string, string>();
-      calls.set(run.delegateSessionID, tools);
-      if (event.type === "session.tool.input.started")
-        tools.set(event.data.id, event.data.name);
-      const tool = tools.get(event.data.id);
+      const log = logFor(run);
+      const callID = event.data.id;
+      if (event.type === "session.tool.input.started") {
+        log.names.set(callID, event.data.name);
+        continue;
+      }
+      const previous = log.current.get(callID);
+      const tool = previous?.tool ?? log.names.get(callID);
       if (tool === undefined || tool === "") continue;
-      const state =
-        event.type === "session.tool.input.started"
-          ? "started"
-          : event.type === "session.tool.success"
-            ? "completed"
-            : "failed";
-      if (state !== "started") tools.delete(event.data.id);
+      const now = Date.now();
+      const base = {
+        callID,
+        tool,
+        startedAt: previous?.startedAt ?? now,
+        input: previous?.input ?? {},
+      };
+      let item: ReviewItem;
+      if (event.type === "session.tool.called") {
+        item = record(log, {
+          ...base,
+          state: "started",
+          input: event.data.input,
+        });
+        log.current.set(callID, item);
+      } else {
+        const output = outputText(event.data);
+        const metadata = event.data.metadata;
+        item = record(log, {
+          ...base,
+          state: event.type === "session.tool.success" ? "completed" : "failed",
+          endedAt: now,
+          ...(output === undefined ? {} : { output }),
+          ...(event.type === "session.tool.failed"
+            ? { error: event.data.error.message }
+            : {}),
+          ...(metadata === undefined ? {} : { metadata: { ...metadata } }),
+        });
+        log.current.delete(callID);
+        log.names.delete(callID);
+      }
       await registration.events.emit("activity", {
         sessionID: run.sessionID,
         turnID: run.turn.id,
+        callID,
         tool,
-        state,
+        state: item.state,
+        input: item.input,
       });
     }
   })().catch((error: unknown) => {

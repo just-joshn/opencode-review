@@ -126,6 +126,15 @@ def rpc(method, **payload):
     return call(f"/api/rpc/review/{method}?location%5Bdirectory%5D={REPO}", {"input": payload})["output"]
 
 
+def refuse(method, message, **payload):
+    try:
+        rpc(method, **payload)
+    except AssertionError as error:
+        assert message in str(error), (method, error)
+    else:
+        raise AssertionError(f"{method} was accepted")
+
+
 def wait_review(parent, run):
     assert run["reviewThreadId"] == parent and run["sessionID"] == parent
     assert run["delegateSessionID"] != parent and run["turn"]["status"] == "inProgress"
@@ -150,12 +159,26 @@ def verify_rpc():
             rpc("start", sessionID=parent, target=target, delivery=delivery)
         except AssertionError as error:
             assert "input" in str(error) or "invalid_request" in str(error), error
+            if delivery == "detached":
+                assert "unknown variant `detached`, expected `inline`" in str(error), error
         else:
             raise AssertionError("Invalid request was accepted")
+    refuse("cancel", "no active turn to interrupt", sessionID=parent)
+    refuse("status", "session not found: ses_unknown", sessionID="ses_unknown")
     run = rpc("start", sessionID=parent, target={"type": "custom", "instructions": " Fixture tool review "}, delivery=None)
+    assert run["turn"]["items"] == [{
+        "type": "userMessage", "id": run["turn"]["id"],
+        "content": [{"type": "text", "text": "Fixture tool review"}],
+    }], run
     result = wait_review(parent, run)
     assert result["turn"]["status"] == "completed", result
     assert result["review_output"] == FINDING, result
+    progress = rpc("progress", sessionID=parent, turnID=run["turn"]["id"])
+    assert progress["done"] is True and progress["cursor"] == progress["events"][-1]["seq"], progress
+    shell = [item for item in progress["events"] if item["tool"] == "shell"]
+    assert [item["state"] for item in shell] == ["started", "completed"], progress
+    assert shell[0]["input"]["command"] == "git status --short" and "MM data.txt" in shell[1]["output"], shell
+    assert rpc("progress", sessionID=parent, turnID=run["turn"]["id"], after=progress["cursor"])["events"] == []
     assert "Fixture review finding." in result["text"]
     review_requests = [item for item in REQUESTS if item["model"] == "reviewer"]
     assert len(review_requests) == 2, review_requests
@@ -231,6 +254,14 @@ def verify_rpc():
     assert failed_result["turn"]["status"] == "failed"
     assert failed_result["review"] == "Reviewer failed to output a response.", failed_result
     assert "Review was interrupted" in failed_result["text"] and failed_result["error"], failed_result
+    WAITING.clear()
+    RELEASE.clear()
+    first = rpc("start", sessionID=parent, target={"type": "custom", "instructions": "Fixture interrupt review"})
+    assert WAITING.wait(12), "Model did not enter the blocking fixture"
+    second = rpc("start", sessionID=parent, target={"type": "custom", "instructions": "Fixture replace review"})
+    RELEASE.set()
+    assert wait_review(parent, first)["turn"]["status"] == "interrupted"
+    assert wait_review(parent, second)["turn"]["status"] == "completed"
     WAITING.clear()
     RELEASE.clear()
     missing = rpc("start", sessionID=parent, target={"type": "custom", "instructions": "Fixture missing reviewer"})

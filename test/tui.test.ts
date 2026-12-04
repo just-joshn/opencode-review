@@ -188,12 +188,16 @@ await test("an inline review shows live progress and finishes with the result", 
     turnID: "msg_other",
     tool: "grep",
     state: "started",
+    callID: "call_grep",
+    input: {},
   });
   await fake.emit.activity({
     sessionID: "ses_parent",
     turnID: "msg_b",
     tool: "read",
     state: "started",
+    callID: "call_read",
+    input: {},
   });
   match(
     await frame(),
@@ -617,6 +621,8 @@ await test("review events update the status line and keep newer reports", async 
     turnID: "msg_b",
     tool: "read",
     state: "completed",
+    callID: "call_read",
+    input: {},
   });
   match(await frame(), /read: completed/);
   await fake.emit.exited(report);

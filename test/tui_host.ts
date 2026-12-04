@@ -12,7 +12,14 @@ type Events = keyof RpcEventsOf;
 interface RpcEventsOf {
   entered: Started;
   exited: Exited;
-  activity: { sessionID: string; turnID: string; tool: string; state: string };
+  activity: {
+    sessionID: string;
+    turnID: string;
+    callID: string;
+    tool: string;
+    state: string;
+    input: Record<string, unknown>;
+  };
   pick: { sessionID: string };
 }
 type Listeners = {
@@ -121,6 +128,7 @@ export function fakeTuiHost(config: FakeTuiOptions = {}) {
       calls.targets.push({ input, options });
       return script.targets(input);
     },
+    progress: () => Promise.resolve({ events: [], cursor: 0, done: true }),
     events: {
       subscribe: () => ({
         [Symbol.asyncIterator]: () => ({

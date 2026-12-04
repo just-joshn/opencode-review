@@ -209,6 +209,7 @@ async function review(
         await delay(20);
       }
       child.kill("SIGINT");
+      await delay(200);
     }
     const code = await Promise.race([
       exit,

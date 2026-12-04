@@ -1,0 +1,166 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.metadata.outputs.version }}
+      is_prerelease: ${{ steps.metadata.outputs.is_prerelease }}
+      dist_tag: ${{ steps.metadata.outputs.dist_tag }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Validate tag and package metadata
+        id: metadata
+        env:
+          TAG: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { appendFileSync, readFileSync } from "node:fs";
+
+          const { TAG: tag, REPOSITORY: repository, GITHUB_OUTPUT: output } = process.env;
+          const semver = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\.(?:0|[1-9]\d*|\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\+([0-9a-zA-Z-]+(?:\.[0-9a-zA-Z-]+)*))?$/;
+          const match = semver.exec(tag);
+          if (!match) throw new Error(`Invalid v-prefixed SemVer tag: ${tag}`);
+
+          const version = tag.slice(1);
+          const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+          if (pkg.version !== version) throw new Error(`Tag ${tag} does not match package version ${pkg.version}`);
+          if (pkg.name !== "@justjoshn/opencode-review" || pkg.private === true) {
+            throw new Error("Expected the public @justjoshn/opencode-review package");
+          }
+          const expectedUrl = `git+https://github.com/${repository}.git`;
+          if (pkg.repository?.url !== expectedUrl) throw new Error(`package.json repository.url must be ${expectedUrl}`);
+
+          const prerelease = match[4];
+          let distTag = "latest";
+          if (prerelease !== undefined) {
+            const id = prerelease.split(".")[0];
+            distTag = /^[a-z][0-9a-z-]*$/i.test(id) && !/^(v\d|latest$)/i.test(id) ? id : "next";
+          }
+          appendFileSync(output, `version=${version}\nis_prerelease=${prerelease !== undefined}\ndist_tag=${distTag}\n`);
+          NODE
+      - name: Install locked dependencies
+        run: npm ci --ignore-scripts
+      - name: Check formatting, types, lint, build, coverage and advisories
+        run: npm run check
+
+  release:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: release
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Verify npm CLI supports Trusted Publishing
+        run: |
+          node --input-type=module <<'NODE'
+          import { execFileSync } from "node:child_process";
+
+          const version = execFileSync("npm", ["--version"], { encoding: "utf8" }).trim();
+          const [major, minor, patch] = version.split(".").map(Number);
+          if (!(major > 11 || (major === 11 && (minor > 5 || (minor === 5 && patch >= 1))))) {
+            throw new Error(`npm CLI ${version} is below the minimum 11.5.1 required for Trusted Publishing`);
+          }
+          NODE
+      - name: Pack tarball and checksums
+        id: pack
+        run: |
+          mkdir -p "$RUNNER_TEMP/pack"
+          tarball="$(npm pack --silent --ignore-scripts --pack-destination "$RUNNER_TEMP/pack")"
+          (cd "$RUNNER_TEMP/pack" && sha256sum "$tarball" > SHA256SUMS.txt)
+          echo "tarball=$RUNNER_TEMP/pack/$tarball" >> "$GITHUB_OUTPUT"
+          echo "checksums=$RUNNER_TEMP/pack/SHA256SUMS.txt" >> "$GITHUB_OUTPUT"
+      - name: Extract changelog release notes
+        id: notes
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          IS_PRERELEASE: ${{ needs.verify.outputs.is_prerelease }}
+        run: |
+          awk -v heading="## $VERSION" '
+            $0 == heading || index($0, heading " ") == 1 { found = 1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          if grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"; then
+            echo "has_changelog=true" >> "$GITHUB_OUTPUT"
+          elif [ "$IS_PRERELEASE" = "true" ]; then
+            echo "has_changelog=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "No changelog section found for $VERSION in CHANGELOG.md" >&2
+            exit 1
+          fi
+      - name: Create draft GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          IS_PRERELEASE: ${{ needs.verify.outputs.is_prerelease }}
+          HAS_CHANGELOG: ${{ steps.notes.outputs.has_changelog }}
+          TARBALL: ${{ steps.pack.outputs.tarball }}
+          CHECKSUMS: ${{ steps.pack.outputs.checksums }}
+        run: |
+          args=(release create "$TAG" "$TARBALL" "$CHECKSUMS" --draft --verify-tag --title "$TAG")
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            args+=(--prerelease)
+          fi
+          if [ "$HAS_CHANGELOG" = "true" ]; then
+            args+=(--notes-file "$RUNNER_TEMP/notes.md")
+          else
+            args+=(--generate-notes)
+          fi
+          gh "${args[@]}"
+      - name: Publish to npm via Trusted Publishing
+        env:
+          TARBALL: ${{ steps.pack.outputs.tarball }}
+          DIST_TAG: ${{ needs.verify.outputs.dist_tag }}
+        run: npm publish "$TARBALL" --provenance --access public --tag "$DIST_TAG"
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          IS_PRERELEASE: ${{ needs.verify.outputs.is_prerelease }}
+        run: |
+          args=(release edit "$TAG" --draft=false)
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            args+=(--latest=false)
+          else
+            args+=(--latest)
+          fi
+          gh "${args[@]}"

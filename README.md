@@ -63,3 +63,9 @@ Project instructions, provider transport, permission decisions, worktrees, and t
 Run `npm run check` and `npm test` to verify the plugin and its review contracts.
 
 `test/native_review.py` starts an isolated local OpenCode server and a deterministic streaming fixture. Set `REVIEW_ADAPTER` to the installed chat streaming adapter ID and `REVIEW_CAPTURE` to a fresh capture directory. Set `REVIEW_TEST_TUI=1` to exercise the terminal picker with tmux. `REVIEW_PLUGIN` can point to an installed package for package-level verification.
+
+## Releases
+
+Push an annotated SemVer tag that matches `package.json` and `CHANGELOG.md`, such as `v0.1.0`. The [release workflow](.github/workflows/release.yml) runs the quality checks, creates a draft GitHub Release with the npm tarball and `SHA256SUMS.txt`, publishes the tarball with provenance through npm Trusted Publishing, and finalizes the GitHub Release.
+
+Before pushing the first release tag, register the package on npm without publishing the version you intend to tag. npm requires an existing package before you can [configure a Trusted Publisher](https://docs.npmjs.com/trusted-publishers/). Set the owner to `just-joshn`, the repository to `opencode-review`, the workflow to `release.yml`, and the environment to `release`. Allow direct `npm publish` for that publisher.

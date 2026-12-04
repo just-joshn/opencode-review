@@ -54,7 +54,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
         REQUESTS.append(request)
         messages = request["messages"]
         text = json.dumps(messages, ensure_ascii=False)
-        tool_request = "Fixture tool review" in text
+        tool_request = "Fixture tool review" in text or "Fixture ask review" in text
         denial_request = "Fixture denied read" in text
         extra_request = "Fixture extra tool" in text
         tool_done = any(item["role"] == "tool" for item in messages)
@@ -68,8 +68,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
         if "Fixture empty review" in text and request["model"] == "reviewer":
             delta, finish = {}, "stop"
         elif (tool_request or denial_request or extra_request) and not tool_done:
-            tool = "read" if denial_request else "fixture_lookup" if extra_request else "review_git"
-            arguments = {"path": str(REPO / ".env")} if denial_request else {} if extra_request else {"args": ["status"]}
+            tool = "read" if denial_request else "fixture_lookup" if extra_request else "shell"
+            arguments = {"path": str(REPO / ".env")} if denial_request else {} if extra_request else {"command": "git status --short"}
             delta = {"tool_calls": [{
                 "index": 0, "id": "call_fixture", "type": "function",
                 "function": {"name": tool, "arguments": json.dumps(arguments)},
@@ -164,7 +164,11 @@ def verify_rpc():
     assert any("Fixture parent keyed instruction." in json.dumps(item["messages"]) for item in review_requests)
     assert any("# Review guidelines:" in json.dumps(item["messages"]) for item in review_requests)
     tool_names = {tool["function"]["name"] for tool in review_requests[0]["tools"]}
-    assert "review_git" in tool_names and not {"bash", "task", "edit", "webfetch"} & tool_names
+    assert {"shell", "edit", "write", "read", "glob", "grep", "fixture_lookup"} <= tool_names, tool_names
+    assert not {"review_git", "webfetch", "websearch", "subagent", "question", "todowrite"} & tool_names, tool_names
+    rubric = (ROOT / "prompts/review-rubric.txt").read_text().strip()
+    system = [item for item in review_requests[0]["messages"] if item["role"] == "system"]
+    assert system and system[0]["content"].lstrip().startswith(rubric[:80]), system[:1]
     assert "MM data.txt" in json.dumps(review_requests[-1]["messages"]), review_requests[-1]
     assert "?? untracked.txt" in json.dumps(review_requests[-1]["messages"])
     assert rpc("status", sessionID=parent)["latest"] == result
@@ -196,7 +200,17 @@ def verify_rpc():
     denied = rpc("start", sessionID=parent, target={"type": "custom", "instructions": "Fixture denied read"})
     assert wait_review(parent, denied)["turn"]["status"] == "completed"
     denied_output = json.dumps([message for message in REQUESTS[-1]["messages"] if message["role"] == "tool"])
-    assert "permission" in denied_output.lower() and "REVIEW_PRIVATE_FIXTURE" not in denied_output, denied_output
+    assert "approval policy is Never; reject command" in denied_output and "REVIEW_PRIVATE_FIXTURE" not in denied_output, denied_output
+    asking = call("/api/session", {"location": {"directory": str(REPO)},
+                                   "model": {"providerID": "fixture", "id": "parent"},
+                                   "permissions": [{"action": "shell", "resource": "*", "effect": "ask"}]})["data"]["id"]
+    ask = rpc("start", sessionID=asking, target={"type": "custom", "instructions": "Fixture ask review"})
+    assert wait_review(asking, ask)["turn"]["status"] == "completed"
+    ask_requests = [item for item in REQUESTS if "Fixture ask review" in json.dumps(item["messages"]) and item["model"] == "reviewer"]
+    ask_output = json.dumps([message for message in ask_requests[-1]["messages"] if message["role"] == "tool"])
+    assert "approval policy is Never; reject command" in ask_output and "MM data.txt" not in ask_output, ask_output
+    pending = call("/api/permission/request")
+    assert not json.dumps(pending).count(asking), pending
     for effect, exposed in [("inherit", True), ("deny", False)]:
         rules = [] if effect == "inherit" else [{"action": "fixture_lookup", "resource": "*", "effect": effect}]
         granted = call("/api/session", {"location": {"directory": str(REPO)},
@@ -210,11 +224,13 @@ def verify_rpc():
     empty = rpc("start", sessionID=parent, target={"type": "custom", "instructions": "Fixture empty review"})
     empty_result = wait_review(parent, empty)
     assert empty_result["turn"]["status"] == "completed", empty_result
-    assert empty_result["text"] == "Reviewer failed to output a response.", empty_result
+    assert empty_result["review"] == "Reviewer failed to output a response.", empty_result
+    assert "Review was interrupted" in empty_result["text"] and empty_result["review_output"] is None, empty_result
     failed = rpc("start", sessionID=parent, target={"type": "custom", "instructions": "Fixture model failure"})
     failed_result = wait_review(parent, failed)
     assert failed_result["turn"]["status"] == "failed"
-    assert failed_result["text"] == "Reviewer failed to output a response.", failed_result
+    assert failed_result["review"] == "Reviewer failed to output a response.", failed_result
+    assert "Review was interrupted" in failed_result["text"] and failed_result["error"], failed_result
     WAITING.clear()
     RELEASE.clear()
     missing = rpc("start", sessionID=parent, target={"type": "custom", "instructions": "Fixture missing reviewer"})
@@ -350,7 +366,7 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider) as mock:
 """)
     config = {
         "plugins": [
-            {"package": str(ROOT), "options": {"review_model": "fixture/reviewer", "review_tools": ["fixture_lookup"]}},
+            {"package": str(ROOT), "options": {"review_model": "fixture/reviewer"}},
             {"package": str(extra_plugin)},
         ],
         "default_agent": "fixture-parent",

@@ -123,7 +123,7 @@ export function targetFromText(text) {
 }
 
 /** @param {string} text */
-export function commandWords(text) {
+function commandWords(text) {
   const words = [];
   const pattern = /\s*((?:[^\s'"\\]+|'[^']*'|"(?:\\.|[^"\\])*"|\\.)+)/gy;
   const source = text.trim();

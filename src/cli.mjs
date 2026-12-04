@@ -42,9 +42,8 @@ function decodeJson(text) {
 async function request(method, path, data) {
   const server = process.env["OPENCODE_REVIEW_SERVER"] ?? "";
   const args = server === "" ? [] : ["--server", server];
-  if (data !== undefined)
-    args.push("api", method, path, "--data", JSON.stringify(data));
-  else args.push("api", method, path);
+  args.push("api", method, path);
+  if (data !== undefined) args.push("--data", JSON.stringify(data));
   try {
     const { stdout } = await exec("opencode", args, {
       maxBuffer: 4 * 1024 * 1024,
@@ -127,6 +126,13 @@ async function main() {
   }
 
   let directory = realpathSync(process.cwd());
+  const createSession = async () => {
+    const response = await post("/api/session", {
+      location: { directory },
+      model: options.model,
+    });
+    return sessionResponse.parse(response).data;
+  };
   let root;
   if (options.skipGitRepoCheck !== true || options.worktree !== undefined) {
     root = (
@@ -169,12 +175,7 @@ async function main() {
   };
   process.on("SIGINT", interrupt);
   try {
-    const { data: session } = sessionResponse.parse(
-      await post("/api/session", {
-        location: { directory },
-        model: options.model,
-      }),
-    );
+    const session = await createSession();
     sessionID = session.id;
     if (options.worktree !== undefined && !interruptionRequested()) {
       const worktree = worktreeResponse.parse(
@@ -187,13 +188,7 @@ async function main() {
       await remove(sessionID);
       sessionID = undefined;
       directory = worktree.directory;
-      const data = sessionResponse.parse(
-        await post("/api/session", {
-          location: { directory },
-          model: options.model,
-        }),
-      );
-      sessionID = data.data.id;
+      sessionID = (await createSession()).id;
     }
     if (interruptionRequested()) {
       process.exitCode = 130;

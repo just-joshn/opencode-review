@@ -6,6 +6,8 @@ import { reviewOutput, type finding, type ReviewTarget } from "./schema.js";
 type Finding = z.infer<typeof finding>;
 type ReviewOutput = z.infer<typeof reviewOutput>;
 
+const noResponse = "Reviewer failed to output a response.";
+
 function loadPrompt(name: string) {
   const source = new URL(`../prompts/${name}`, import.meta.url);
   const compiledTest = new URL(`../../prompts/${name}`, import.meta.url);
@@ -75,9 +77,8 @@ export function targetHint(target: ReviewTarget) {
       return `changes against '${target.branch}'`;
     case "commit": {
       const short = Array.from(target.sha).slice(0, 7).join("");
-      return (target.title ?? "") === ""
-        ? `commit ${short}`
-        : `commit ${short}: ${target.title ?? ""}`;
+      const title = target.title ?? "";
+      return title === "" ? `commit ${short}` : `commit ${short}: ${title}`;
     }
     case "custom":
       return target.instructions;
@@ -140,11 +141,8 @@ export function formatFindings(
       absolute_file_path: file,
       line_range: { start, end },
     } = item.code_location;
-    const checkbox = selected
-      ? selected[index] === false
-        ? "[ ] "
-        : "[x] "
-      : "";
+    let checkbox = "";
+    if (selected) checkbox = selected[index] === false ? "[ ] " : "[x] ";
     lines.push(
       "",
       `- ${checkbox}${item.title} — ${file}:${String(start)}-${String(end)}`,
@@ -162,7 +160,7 @@ export function formatExit(output: ReviewOutput | null) {
     return {
       context: interrupted(),
       text: interruptedText,
-      review: "Reviewer failed to output a response.",
+      review: noResponse,
     };
   }
   const explanation = trimReviewText(output.overall_explanation);
@@ -171,7 +169,7 @@ export function formatExit(output: ReviewOutput | null) {
     : "";
   const text =
     [explanation, trimReviewText(findings)].filter(Boolean).join("\n\n") ||
-    "Reviewer failed to output a response.";
+    noResponse;
   return {
     context: success({
       results: explanation + (findings ? `\n${findings}` : ""),

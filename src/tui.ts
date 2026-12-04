@@ -70,23 +70,27 @@ export default Plugin.define({
       };
     };
 
-    const onEntered = ({ data }: { data: Started }) => {
-      const latest = reports()[data.sessionID];
-      if (latest && latest.turn.id >= data.turn.id) return;
-      setActive((runs) => ({ ...runs, [data.sessionID]: data }));
+    const onEntered = (run: Started) => {
+      const latest = reports()[run.sessionID];
+      if (latest && latest.turn.id >= run.turn.id) return;
+      setActive((runs) => ({ ...runs, [run.sessionID]: run }));
     };
-    const onExited = ({ data }: { data: Exited }) => {
-      const running = active()[data.sessionID];
-      if (running?.turn.id === data.turn.id) {
-        setActive((runs) => ({ ...runs, [data.sessionID]: undefined }));
-        setActivity((state) => ({ ...state, [data.sessionID]: undefined }));
+    const onExited = (report: Exited) => {
+      const running = active()[report.sessionID];
+      if (running?.turn.id === report.turn.id) {
+        setActive((runs) => ({ ...runs, [report.sessionID]: undefined }));
+        setActivity((state) => ({ ...state, [report.sessionID]: undefined }));
       }
-      const latest = reports()[data.sessionID];
-      if (!latest || latest.turn.id <= data.turn.id)
-        setReports((runs) => ({ ...runs, [data.sessionID]: data }));
+      const latest = reports()[report.sessionID];
+      if (!latest || latest.turn.id <= report.turn.id)
+        setReports((runs) => ({ ...runs, [report.sessionID]: report }));
     };
-    const stopEntered = api.events.on("entered", onEntered);
-    const stopExited = api.events.on("exited", onExited);
+    const stopEntered = api.events.on("entered", ({ data }) => {
+      onEntered(data);
+    });
+    const stopExited = api.events.on("exited", ({ data }) => {
+      onExited(data);
+    });
     const stopActivity = api.events.on("activity", ({ data }) => {
       if (active()[data.sessionID]?.turn.id !== data.turnID) return;
       setActivity((state) => ({
@@ -198,11 +202,9 @@ export default Plugin.define({
           throw error;
         });
       if (isNew) ui.router.navigate({ type: "session", sessionID });
-      onEntered({ data: run });
+      onEntered(run);
       try {
-        onExited({
-          data: await api.wait({ sessionID, turnID: run.turn.id }, options),
-        });
+        onExited(await api.wait({ sessionID, turnID: run.turn.id }, options));
       } catch (error) {
         const status = await api
           .status({ sessionID }, options)
@@ -211,8 +213,8 @@ export default Plugin.define({
           const parentID = sessionID;
           setActive((runs) => ({ ...runs, [parentID]: undefined }));
         }
-        if (status?.latest) onExited({ data: status.latest });
-        if (status?.active) onEntered({ data: status.active });
+        if (status?.latest) onExited(status.latest);
+        if (status?.active) onEntered(status.active);
         throw error;
       }
     }
@@ -244,7 +246,7 @@ export default Plugin.define({
                 { sessionID },
                 locationFor(sessionID),
               );
-              if (status.latest) onExited({ data: status.latest });
+              if (status.latest) onExited(status.latest);
               ui.panel.open(panel);
             } catch (error) {
               showError(ui.toast, error);
@@ -300,8 +302,8 @@ export default Plugin.define({
           api
             .status({ sessionID }, locationFor(sessionID))
             .then(({ active, latest }) => {
-              if (active) onEntered({ data: active });
-              if (latest) onExited({ data: latest });
+              if (active) onEntered(active);
+              if (latest) onExited(latest);
             })
             .catch((error: unknown) => {
               showError(ui.toast, error);

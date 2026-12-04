@@ -24,7 +24,6 @@ import {
 const reviewer = "opencode-review";
 const gitTool = "review_git";
 const readTools = new Set(["read", "glob", "grep", gitTool]);
-const supportActions = new Set(["external_directory"]);
 const blockedTool =
   /^(?:web(?:fetch|search)|spawn_agent|subagent|multi_agent|task|goal|shell|bash|edit|write)(?:$|[_-])/;
 const toolNames = z.array(
@@ -149,8 +148,7 @@ async function setup(ctx: Context) {
     };
   }
 
-  function asStarted(value: unknown) {
-    const run = withNativeIds(value);
+  function asStarted(run: unknown) {
     if (run === null || typeof run !== "object" || !("turn" in run))
       return undefined;
     const { turn } = run;
@@ -192,7 +190,9 @@ async function setup(ctx: Context) {
   }
 
   async function readActive(sessionID: string) {
-    return asStarted(await ctx.storage.get(activeKey(sessionID)));
+    return asStarted(
+      withNativeIds(await ctx.storage.get(activeKey(sessionID))),
+    );
   }
 
   async function release(run: Started) {
@@ -225,15 +225,14 @@ async function setup(ctx: Context) {
   async function finish(run: Started): Promise<Exited> {
     const child = { sessionID: run.delegateSessionID };
     const signal = lifecycle.signal;
-    const outcome = await (async () => {
-      try {
-        await ctx.session.wait(child, { signal });
-        return (await ctx.session.get(child, { signal })).outcome;
-      } catch (error) {
+    const options = { signal };
+    const outcome = await ctx.session
+      .wait(child, options)
+      .then(async () => (await ctx.session.get(child, options)).outcome)
+      .catch((error: unknown) => {
         if (!isMissingSession(error)) throw error;
-        return "interrupted";
-      }
-    })();
+        return "interrupted" as const;
+      });
     const messages =
       outcome === "succeeded"
         ? await ctx.session.context(child, { signal })
@@ -470,9 +469,7 @@ async function setup(ctx: Context) {
   await ctx.session.hook("context", (event) => {
     event.tools = Object.fromEntries(
       Object.entries(event.tools).filter(([name]) =>
-        event.agent === reviewer
-          ? enabledTools.has(name) && !blockedTool.test(name)
-          : name !== gitTool,
+        event.agent === reviewer ? enabledTools.has(name) : name !== gitTool,
       ),
     );
   });
@@ -480,8 +477,7 @@ async function setup(ctx: Context) {
     if (event.agent !== reviewer && !delegates.has(event.sessionID)) return;
     if (
       event.effect === "ask" ||
-      (!enabledTools.has(event.action) && !supportActions.has(event.action)) ||
-      blockedTool.test(event.action)
+      (event.action !== "external_directory" && !enabledTools.has(event.action))
     ) {
       event.effect = "deny";
       event.message = "Code review cannot request approval or use this action.";
@@ -632,7 +628,7 @@ async function setup(ctx: Context) {
         limit: 100,
       });
       for (const { value } of page.entries) {
-        const run = asStarted(value);
+        const run = asStarted(withNativeIds(value));
         if (
           run?.directory === ctx.location.directory &&
           !starting.has(run.sessionID)

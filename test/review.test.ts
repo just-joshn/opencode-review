@@ -10,11 +10,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import {
-  cliArguments,
-  targetFromArgs,
-  targetFromText,
-} from "../src/arguments.mjs";
+import { targetFromText } from "../src/arguments.mjs";
 import {
   currentBranch,
   localBranches,
@@ -98,45 +94,7 @@ await test("the documented targets produce the original prompts and hints", () =
   );
 });
 
-await test("CLI rejects conflicting targets and preserves stdin and inline instructions", () => {
-  const stdin = () => " Check output \n";
-  throws(
-    () =>
-      targetFromArgs(
-        ["--commit", "HEAD", "--base", "main", "--uncommitted"],
-        stdin,
-      ),
-    /Specify only one review target/,
-  );
-  throws(
-    () => targetFromArgs(["--commit", "HEAD", "--base", "main"], stdin),
-    /Specify only one review target/,
-  );
-  throws(
-    () => targetFromArgs(["--uncommitted", "custom"], stdin),
-    /Specify only one review target/,
-  );
-  throws(
-    () => targetFromArgs(["--title", "A title"], stdin),
-    /--title requires --commit/,
-  );
-  deepEqual(targetFromArgs(["--commit", "HEAD", "--title", "A title"], stdin), {
-    type: "commit",
-    sha: "HEAD",
-    title: "A title",
-  });
-  deepEqual(targetFromArgs(["-"], stdin), {
-    type: "custom",
-    instructions: "Check output",
-  });
-  throws(
-    () => targetFromArgs(["-"], () => " "),
-    /Review prompt cannot be empty/,
-  );
-  throws(
-    () => targetFromArgs([], stdin),
-    /Specify --uncommitted, --base, --commit/,
-  );
+await test("inline instructions keep their quoting and line breaks", () => {
   deepEqual(
     targetFromText('Check the author\'s "retry" logic\nand the tests.'),
     {
@@ -217,54 +175,6 @@ await test("inline text is always custom instructions, including text that start
     instructions: "--base main --title 'x'",
   });
   throws(() => targetFromText(" "), /Review prompt cannot be empty/);
-});
-
-await test("headless flags leave the selected review target and native model variant intact", () => {
-  deepEqual(
-    cliArguments(
-      [
-        "--commit",
-        " HEAD ",
-        "--title",
-        "A title",
-        "-w=topic",
-        "-m",
-        "fixture/reviewer#high",
-        "--json",
-        "--ephemeral",
-        "-o",
-        "result.txt",
-      ],
-      () => "",
-    ),
-    {
-      target: { type: "commit", sha: "HEAD", title: "A title" },
-      worktree: { name: "topic" },
-      model: { providerID: "fixture", id: "reviewer", variant: "high" },
-      json: true,
-      ephemeral: true,
-      skipGitRepoCheck: undefined,
-      output: "result.txt",
-    },
-  );
-  throws(
-    () => cliArguments(["--uncommitted", "-m", "reviewer"], () => ""),
-    /--model must use/,
-  );
-  deepEqual(
-    cliArguments(["--help"], () => ""),
-    { help: true },
-  );
-  const literalTarget = cliArguments(
-    ["--skip-git-repo-check", "--", "--base main"],
-    () => "",
-  );
-  equal(literalTarget.help, undefined);
-  deepEqual(literalTarget.target, {
-    type: "custom",
-    instructions: "--base main",
-  });
-  equal(literalTarget.skipGitRepoCheck, true);
 });
 
 await test("base resolution follows the upstream only when ahead, and has a no-base fallback", async () => {

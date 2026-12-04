@@ -1,6 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import type { z } from "zod";
 import { trimReviewText } from "./arguments.mjs";
+
+export { targetHint } from "./arguments.mjs";
 import { reviewOutput, type finding, type ReviewTarget } from "./schema.js";
 
 type Finding = z.infer<typeof finding>;
@@ -66,22 +68,6 @@ export function normalizeTarget(target: ReviewTarget): ReviewTarget {
       if (!instructions) throw new Error("instructions must not be empty");
       return { type: target.type, instructions };
     }
-  }
-}
-
-export function targetHint(target: ReviewTarget) {
-  switch (target.type) {
-    case "uncommittedChanges":
-      return "current changes";
-    case "baseBranch":
-      return `changes against '${target.branch}'`;
-    case "commit": {
-      const short = Array.from(target.sha).slice(0, 7).join("");
-      const title = target.title ?? "";
-      return title === "" ? `commit ${short}` : `commit ${short}: ${title}`;
-    }
-    case "custom":
-      return target.instructions;
   }
 }
 

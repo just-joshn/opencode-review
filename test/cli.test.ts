@@ -1,4 +1,4 @@
-import { deepEqual, equal, match } from "node:assert/strict";
+import { deepEqual, equal, match, ok } from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import {
   existsSync,
@@ -15,10 +15,16 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
+import { helpText } from "../src/arguments.mjs";
 
 const cli = fileURLToPath(new URL("../src/cli.mjs", import.meta.url));
+const version = z
+  .object({ version: z.string() })
+  .parse(JSON.parse(readFileSync("package.json", "utf8"))).version;
 const interrupted =
   "Review was interrupted. Please re-run /review and wait for it to complete.";
+const fixtureText =
+  "Fixture explanation.\n\nReview comment:\n\n- [P1] Fixture finding — /repo/a.txt:1-1\n  Detail.";
 
 const server = `
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -49,9 +55,20 @@ const run = {
   delegateSessionID: "ses_review",
   turn: { id: "msg_turn", status: "inProgress" },
 };
-const exited = (status, text) => ({
-  output: { ...run, text, turn: { id: "msg_turn", status } },
+const text = ${JSON.stringify(fixtureText)};
+const exited = (status, body, error) => ({
+  output: { ...run, text: body, ...(error ? { error } : {}), turn: { id: "msg_turn", status } },
 });
+const tools = [
+  { seq: 1, callID: "c1", tool: "shell", state: "started", input: { command: "git status --short" }, startedAt: 100 },
+  { seq: 2, callID: "c1", tool: "shell", state: "completed", input: { command: "git status --short" }, output: " M a.txt\\n", metadata: { exit: 0 }, startedAt: 100, endedAt: 103 },
+  { seq: 3, callID: "c2", tool: "shell", state: "completed", input: { command: "false", workdir: "/elsewhere" }, output: "", metadata: { exit: 3 }, startedAt: 110, endedAt: 111 },
+  { seq: 4, callID: "c3", tool: "edit", state: "started", input: { filePath: "/repo/a.txt" }, startedAt: 120 },
+  { seq: 5, callID: "c3", tool: "edit", state: "completed", input: { filePath: "/repo/a.txt" }, metadata: { files: [{ file: "/repo/a.txt" }] }, startedAt: 120, endedAt: 121 },
+  { seq: 6, callID: "c4", tool: "fixture_lookup", state: "started", input: {}, startedAt: 130 },
+  { seq: 7, callID: "c4", tool: "fixture_lookup", state: "failed", input: {}, error: "lookup failed", startedAt: 130, endedAt: 131 },
+  { seq: 8, callID: "c5", tool: "grep", state: "completed", input: { pattern: "x" }, output: "a.txt:1", startedAt: 140, endedAt: 141 },
+];
 if (args.includes("DELETE")) {
   if (mode === "delete-fails") {
     process.stderr.write("cannot delete\\n");
@@ -63,16 +80,16 @@ if (path === "/api/session") {
   if (mode === "hang-session") await hang();
   if (mode === "garbage") process.stdout.write("not json\\n");
   else if (mode === "bad-session") reply({ data: {} });
-  else reply({ data: { id: mode === "worktree" && count("sessions") > 1 ? "ses_worktree" : "ses_parent", projectID: "prj" } });
-} else if (path === "/api/worktree") {
-  reply({ directory: "/fake/worktree" });
+  else if (mode === "no-model") reply({ data: { id: "ses_parent" } });
+  else reply({ data: { id: "ses_parent", model: process.env.FAKE_MODEL ? JSON.parse(process.env.FAKE_MODEL) : { providerID: "fixture", id: "parent", variant: "high" } } });
 } else if (path.startsWith("/api/rpc/review/start")) {
   if (mode === "unavailable" && count("starts") <= 2) {
     process.stdout.write(JSON.stringify({ type: "rpc.unavailable", message: "Review is starting" }) + "\\n");
     process.exit(1);
   }
+  if (mode === "hang-start") await hang();
   if (mode === "rejected") {
-    process.stdout.write(JSON.stringify({ type: "invalid_request", message: "Wait for the current turn to finish" }) + "\\n");
+    process.stdout.write(JSON.stringify({ type: "invalid_request", message: "branch must not be empty" }) + "\\n");
     process.exit(1);
   }
   if (mode === "stderr") {
@@ -84,12 +101,28 @@ if (path === "/api/session") {
   if (mode === "hang-cancel") await hang();
   writeFileSync(join(state, "cancelled"), "");
   reply({ output: { interrupted: true } });
+} else if (path.startsWith("/api/rpc/review/progress")) {
+  if (mode === "hang-progress" || mode === "hang-cancel") {
+    while (!existsSync(join(state, "cancelled"))) {
+      if (mode === "hang-cancel") await hang();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    reply({ output: { events: [], cursor: 0, done: true } });
+  } else if (mode === "paged" && count("pages") === 1) {
+    reply({ output: { events: tools.slice(0, 2), cursor: 2, done: false } });
+  } else if (mode === "paged") {
+    reply({ output: { events: tools.slice(2), cursor: 8, done: true } });
+  } else if (mode === "quiet") {
+    reply({ output: { events: [], cursor: 0, done: true } });
+  } else {
+    reply({ output: { events: tools, cursor: 8, done: true } });
+  }
 } else if (path.startsWith("/api/rpc/review/wait")) {
-  if (mode === "failed") reply(exited("failed", "Review failed text."));
-  else if (mode === "interrupted") reply(exited("interrupted", "Review stopped."));
-  else if (mode === "ok" || mode === "unavailable" || mode === "worktree" || mode === "delete-fails") reply(exited("completed", "Review passed."));
+  if (mode === "failed") reply(exited("failed", ${JSON.stringify(interrupted)}, "Provider exploded"));
+  else if (mode === "interrupted") reply(exited("interrupted", ${JSON.stringify(interrupted)}));
+  else if (mode === "empty") reply(exited("completed", ${JSON.stringify(interrupted)}));
   else if (existsSync(join(state, "cancelled"))) reply(exited("interrupted", ${JSON.stringify(interrupted)}));
-  else await hang();
+  else reply(exited("completed", text));
 }
 `;
 
@@ -113,10 +146,9 @@ interface Outcome {
 
 interface Options {
   git?: boolean;
-  skipGitCheck?: boolean;
-  stdin?: string;
-  prompt?: string[];
+  stdin?: Uint8Array | string;
   env?: Record<string, string>;
+  cwd?: string;
 }
 
 async function review(
@@ -138,24 +170,19 @@ async function review(
   writeFileSync(calls, "");
   writeFileSync(join(directory, "requests"), "");
   const work = join(directory, "work");
-  mkdirSync(work);
+  mkdirSync(join(work, "nested"), { recursive: true });
   if (options.git === true) execFileSync("git", ["init", "-q", work]);
-  const skip = options.skipGitCheck === false ? [] : ["--skip-git-repo-check"];
-  const child = spawn(
-    process.execPath,
-    [cli, ...skip, ...args, ...(options.prompt ?? ["Check output"])],
-    {
-      cwd: work,
-      env: {
-        ...process.env,
-        PATH: `${bin}:${process.env["PATH"] ?? ""}`,
-        FAKE_MODE: mode,
-        FAKE_STATE: directory,
-        ...options.env,
-      },
-      stdio: ["pipe", "pipe", "pipe"],
+  const child = spawn(process.execPath, [cli, ...args], {
+    cwd: join(work, options.cwd ?? ""),
+    env: {
+      ...process.env,
+      PATH: `${bin}:${process.env["PATH"] ?? ""}`,
+      FAKE_MODE: mode,
+      FAKE_STATE: directory,
+      ...options.env,
     },
-  );
+    stdio: ["pipe", "pipe", "pipe"],
+  });
   child.stdin.end(options.stdin ?? "");
   let stdout = "";
   let stderr = "";
@@ -181,8 +208,8 @@ async function review(
     }
     const code = await Promise.race([
       exit,
-      delay(5_000).then(() => {
-        throw new Error("The review did not exit after the interrupt");
+      delay(8_000).then(() => {
+        throw new Error("The review did not exit");
       }),
     ]);
     const output = join(work, "result.txt");
@@ -204,136 +231,382 @@ async function review(
   }
 }
 
-await test("Ctrl+C stops a review whose session request never answers", async () => {
-  const outcome = await review("hang-session", [], ["/api/session"]);
-  equal(outcome.code, 130);
-  equal(outcome.calls.includes("/api/rpc/review/start"), false);
-});
-
-await test("Ctrl+C cancels a running review and reports the interruption", async () => {
-  const outcome = await review("hang-wait", [], ["/api/rpc/review/wait"]);
-  equal(outcome.code, 130);
-  match(outcome.calls, /\/api\/rpc\/review\/cancel/);
-  equal(outcome.stdout, `${interrupted}\n`);
-});
-
-await test("a second Ctrl+C stops a review whose cancellation never answers", async () => {
-  const outcome = await review(
-    "hang-cancel",
-    [],
-    ["/api/rpc/review/wait", "/api/rpc/review/cancel"],
-  );
-  equal(outcome.code, 130);
-});
-
-await test("the last message file keeps the result of a failed review", async () => {
-  const outcome = await review("failed", ["-o", "result.txt"]);
-  equal(outcome.code, 1);
-  equal(outcome.saved, "Review failed text.");
-});
-
-const location = (directory: string) => ({
-  location: encodeURIComponent(directory),
-});
+const eventLine = z.record(z.string(), z.unknown());
+const events = (text: string) =>
+  text
+    .trim()
+    .split("\n")
+    .map((line) => eventLine.parse(JSON.parse(line)));
+const skip = "--skip-git-repo-check";
+const location = (directory: string) =>
+  `?location%5Bdirectory%5D=${encodeURIComponent(directory)}`;
 const rpc = (method: string, directory: string) =>
-  `/api/rpc/review/${method}?location%5Bdirectory%5D=${location(directory).location}`;
+  `/api/rpc/review/${method}${location(directory)}`;
+const header = (directory: string, hint: string) =>
+  `OpenCode Review v${version}\n--------\nworkdir: ${directory}\nmodel: parent\nprovider: fixture\nreasoning effort: high\nsession id: ses_parent\n--------\nuser\n${hint}\n`;
+const blocks = (directory: string) =>
+  `exec\ngit status --short in ${directory}\n succeeded in 3ms:\n M a.txt\n\nexec\nfalse in /elsewhere\n exited 3 in 1ms:\napply patch\npatch: completed\n/repo/a.txt\nmcp: fixture_lookup started\nmcp: fixture_lookup (failed)\nlookup failed\nmcp: grep started\nmcp: grep (completed)\n`;
 
 await test("--help prints the usage without contacting OpenCode", async () => {
-  const outcome = await review("ok", ["--help"], [], { prompt: [] });
+  const outcome = await review("ok", ["--help"]);
   equal(outcome.code, 0);
-  match(outcome.stdout, /^Usage: opencode-review/);
-  match(outcome.stdout, /--worktree/);
+  equal(outcome.stdout, helpText);
+  equal(outcome.stderr, "");
   deepEqual(outcome.requests, []);
 });
 
-await test("a review outside a Git worktree is refused unless the check is skipped", async () => {
-  const outcome = await review("ok", [], [], { skipGitCheck: false });
-  equal(outcome.code, 1);
-  match(
+await test("argument errors use the usage style and exit with 2", async () => {
+  const outcome = await review("ok", ["a", "b"]);
+  equal(outcome.code, 2);
+  equal(
     outcome.stderr,
-    /Run code review inside a Git worktree, or pass --skip-git-repo-check\./,
+    "error: unexpected argument 'b' found\n\nUsage: opencode-review [OPTIONS] [PROMPT]\n\nFor more information, try '--help'.\n",
   );
+  equal(outcome.stdout, "");
   deepEqual(outcome.requests, []);
 });
 
-await test("a completed review prints its text, saves it and sends the chosen model", async () => {
-  const outcome = await review(
-    "ok",
-    ["-o", "result.txt", "--model", "fixture/reviewer#high"],
-    [],
-    { git: true, skipGitCheck: false },
+await test("runtime errors carry the Error prefix and exit with 1", async () => {
+  const none = await review("ok", [skip]);
+  equal(none.code, 1);
+  equal(
+    none.stderr,
+    "Error: Specify --uncommitted, --base, --commit, or provide custom review instructions\n",
   );
-  equal(outcome.code, 0);
-  equal(outcome.stdout, "Review passed.\n");
-  equal(outcome.saved, "Review passed.");
-  deepEqual(
-    outcome.requests.map(({ method, path, data }) => ({ method, path, data })),
-    [
-      {
-        method: "POST",
-        path: "/api/session",
-        data: {
-          location: { directory: outcome.directory },
-          model: { providerID: "fixture", id: "reviewer", variant: "high" },
-        },
-      },
-      {
-        method: "POST",
-        path: rpc("start", outcome.directory),
-        data: {
-          input: {
-            sessionID: "ses_parent",
-            target: { type: "custom", instructions: "Check output" },
-          },
-        },
-      },
-      {
-        method: "POST",
-        path: rpc("wait", outcome.directory),
-        data: { input: { sessionID: "ses_parent", turnID: "msg_turn" } },
-      },
-    ],
+  const blank = await review("ok", [skip, " "]);
+  equal(blank.code, 1);
+  equal(blank.stderr, "Error: Review prompt cannot be empty\n");
+  const worktree = await review("ok", ["--worktree", "--uncommitted", skip]);
+  equal(worktree.code, 1);
+  equal(
+    worktree.stderr,
+    "Error: `--worktree` is not supported for code review\n",
   );
+  const named = await review("ok", ["-w=topic", "--uncommitted", skip]);
+  equal(named.stderr, worktree.stderr);
+  const model = await review("ok", [skip, "--uncommitted", "-m", "reviewer"]);
+  equal(model.code, 1);
+  match(model.stderr, /^Error: --model must use provider\/model/);
+  for (const outcome of [none, blank, worktree, named, model])
+    deepEqual(outcome.requests, []);
 });
 
-await test("review instructions can be read from standard input", async () => {
-  const outcome = await review("ok", [], [], {
-    prompt: ["-"],
-    stdin: "  Review from stdin \n",
+await test("a prompt of a dash reads standard input and rejects what cannot be decoded", async () => {
+  const ok = await review("ok", [skip, "-"], [], {
+    stdin: Buffer.concat([
+      Buffer.from([0xef, 0xbb, 0xbf]),
+      Buffer.from("  Review from stdin \n"),
+    ]),
   });
-  equal(outcome.code, 0);
-  const start = outcome.requests.find((entry) => entry.path.includes("/start"));
+  equal(ok.code, 0);
+  const start = ok.requests.find((entry) => entry.path.includes("/start"));
   deepEqual(start?.data, {
     input: {
       sessionID: "ses_parent",
       target: { type: "custom", instructions: "Review from stdin" },
     },
   });
+  const wide = await review("ok", [skip, "-"], [], {
+    stdin: Buffer.from("﻿Check wide", "utf16le"),
+  });
+  deepEqual(
+    wide.requests.find((entry) => entry.path.includes("/start"))?.data,
+    {
+      input: {
+        sessionID: "ses_parent",
+        target: { type: "custom", instructions: "Check wide" },
+      },
+    },
+  );
+  const blank = await review("ok", [skip, "-"], [], { stdin: " \n" });
+  equal(blank.code, 1);
+  equal(blank.stderr, "No prompt provided via stdin.\n");
+  const broken = await review("ok", [skip, "-"], [], {
+    stdin: Uint8Array.from([0x68, 0xff]),
+  });
+  equal(broken.code, 1);
+  match(
+    broken.stderr,
+    /^Failed to read prompt from stdin: input is not valid UTF-8 \(invalid byte at offset 1\)\. /,
+  );
+  const wideBroken = await review("ok", [skip, "-"], [], {
+    stdin: Uint8Array.from([0xff, 0xfe, 0x00, 0x00, 0x00, 0x00]),
+  });
+  match(
+    wideBroken.stderr,
+    /^Failed to read prompt from stdin: input appears to be UTF-32LE\./,
+  );
+  for (const outcome of [blank, broken, wideBroken])
+    deepEqual(outcome.requests, []);
 });
 
-await test("--json prints the review events and --ephemeral removes the session", async () => {
-  const outcome = await review("ok", ["--json", "--ephemeral"]);
+await test("a repository is found by walking up for a .git entry, without running git", async () => {
+  const outside = await review("ok", ["--uncommitted"]);
+  equal(outside.code, 1);
+  equal(
+    outside.stderr,
+    "Not inside a trusted directory and --skip-git-repo-check was not specified.\n",
+  );
+  deepEqual(outside.requests, []);
+  const nested = await review("ok", ["--uncommitted"], [], {
+    git: true,
+    cwd: "nested",
+  });
+  equal(nested.code, 0);
+  const custom = await review("ok", ["Check it"]);
+  equal(custom.code, 1);
+  equal(custom.stderr, outside.stderr);
+  const skipped = await review("ok", [skip, "--base", "main"]);
+  equal(skipped.code, 0);
+});
+
+await test("a completed review prints its blocks on stderr and its text on stdout", async () => {
+  const outcome = await review(
+    "ok",
+    [skip, "--uncommitted", "-o", "result.txt"],
+    [],
+    { cwd: "" },
+  );
   equal(outcome.code, 0);
-  const [entered, exited, ...rest] = outcome.stdout.trim().split("\n");
-  deepEqual(rest, []);
-  deepEqual(JSON.parse(entered ?? ""), {
-    type: "review.entered",
-    sessionID: "ses_parent",
-    delegateSessionID: "ses_review",
-    turn: { id: "msg_turn", status: "inProgress" },
+  equal(outcome.stdout, `${fixtureText}\n`);
+  equal(
+    outcome.stderr,
+    `${header(outcome.directory, "current changes")}${blocks(outcome.directory)}opencode\n${fixtureText}\n`,
+  );
+  equal(outcome.stderr.includes("tokens used"), false);
+  equal(outcome.saved, fixtureText);
+  deepEqual(
+    outcome.requests.map(({ method, path }) => `${method} ${path}`),
+    [
+      "POST /api/session",
+      `POST ${rpc("start", outcome.directory)}`,
+      `POST ${rpc("progress", outcome.directory)}`,
+      `POST ${rpc("wait", outcome.directory)}`,
+    ],
+  );
+  deepEqual(outcome.requests[1]?.data, {
+    input: { sessionID: "ses_parent", target: { type: "uncommittedChanges" } },
   });
-  deepEqual(JSON.parse(exited ?? ""), {
-    type: "review.exited",
-    sessionID: "ses_parent",
-    delegateSessionID: "ses_review",
-    text: "Review passed.",
-    turn: { id: "msg_turn", status: "completed" },
+  deepEqual(outcome.requests[2]?.data, {
+    input: { sessionID: "ses_parent", turnID: "msg_turn", after: 0 },
   });
+});
+
+await test("progress is followed page by page from the cursor", async () => {
+  const outcome = await review("paged", [skip, "--uncommitted"]);
+  equal(outcome.code, 0);
+  const polls = outcome.requests.filter((entry) =>
+    entry.path.includes("/progress"),
+  );
+  deepEqual(
+    polls.map((entry) => entry.data),
+    [
+      { input: { sessionID: "ses_parent", turnID: "msg_turn", after: 0 } },
+      { input: { sessionID: "ses_parent", turnID: "msg_turn", after: 2 } },
+    ],
+  );
+  match(outcome.stderr, /exec\ngit status --short in .*\n succeeded in 3ms:/);
+  match(outcome.stderr, /mcp: grep \(completed\)/);
+});
+
+await test("the header names the model, the provider and the variant of the session", async () => {
+  const plain = await review("ok", [skip, "--uncommitted"], [], {
+    env: {
+      FAKE_MODEL: JSON.stringify({ providerID: "acme", id: "m1" }),
+    },
+  });
+  match(plain.stderr, /model: m1\nprovider: acme\nreasoning effort: none\n/);
+  const unknown = await review("no-model", [skip, "--uncommitted"]);
+  match(
+    unknown.stderr,
+    /model: default\nprovider: default\nreasoning effort: none\n/,
+  );
+  const chosen = await review("ok", [
+    skip,
+    "-m",
+    "fixture/reviewer#high",
+    "--uncommitted",
+  ]);
+  deepEqual(chosen.requests[0]?.data, {
+    location: { directory: chosen.directory },
+    model: { providerID: "fixture", id: "reviewer", variant: "high" },
+  });
+  const defaulted = await review("ok", [skip, "--uncommitted"], [], {
+    env: {
+      FAKE_MODEL: JSON.stringify({
+        providerID: "acme",
+        id: "m1",
+        variant: "default",
+      }),
+    },
+  });
+  match(defaulted.stderr, /reasoning effort: none\n/);
+});
+
+await test("a final message is printed once when stdout is the last message file", async () => {
+  const outcome = await review("ok", [
+    skip,
+    "--uncommitted",
+    "-o",
+    "/dev/stdout",
+  ]);
+  equal(outcome.code, 0);
+  equal(outcome.stdout, `${fixtureText}\n`);
+});
+
+await test("--json prints exactly the event stream and --ephemeral removes the session", async () => {
+  const outcome = await review("ok", [
+    skip,
+    "--json",
+    "--ephemeral",
+    "-o",
+    "result.txt",
+    "--uncommitted",
+  ]);
+  equal(outcome.code, 0);
+  equal(outcome.stderr, "");
+  const lines = events(outcome.stdout);
+  deepEqual(lines, [
+    { type: "thread.started", thread_id: "ses_parent" },
+    { type: "turn.started" },
+    {
+      type: "item.started",
+      item: {
+        id: "item_0",
+        type: "command_execution",
+        command: "git status --short",
+        aggregated_output: "",
+        exit_code: null,
+        status: "in_progress",
+      },
+    },
+    {
+      type: "item.completed",
+      item: {
+        id: "item_0",
+        type: "command_execution",
+        command: "git status --short",
+        aggregated_output: " M a.txt\n",
+        exit_code: 0,
+        status: "completed",
+      },
+    },
+    {
+      type: "item.started",
+      item: {
+        id: "item_1",
+        type: "command_execution",
+        command: "false",
+        aggregated_output: "",
+        exit_code: null,
+        status: "in_progress",
+      },
+    },
+    {
+      type: "item.completed",
+      item: {
+        id: "item_1",
+        type: "command_execution",
+        command: "false",
+        aggregated_output: "",
+        exit_code: 3,
+        status: "failed",
+      },
+    },
+    {
+      type: "item.started",
+      item: {
+        id: "item_2",
+        type: "file_change",
+        changes: [{ path: "/repo/a.txt", kind: "update" }],
+        status: "in_progress",
+      },
+    },
+    {
+      type: "item.completed",
+      item: {
+        id: "item_2",
+        type: "file_change",
+        changes: [{ path: "/repo/a.txt", kind: "update" }],
+        status: "completed",
+      },
+    },
+    {
+      type: "item.started",
+      item: {
+        id: "item_3",
+        type: "mcp_tool_call",
+        server: "opencode",
+        tool: "fixture_lookup",
+        arguments: {},
+        result: null,
+        error: null,
+        status: "in_progress",
+      },
+    },
+    {
+      type: "item.completed",
+      item: {
+        id: "item_3",
+        type: "mcp_tool_call",
+        server: "opencode",
+        tool: "fixture_lookup",
+        arguments: {},
+        result: null,
+        error: { message: "lookup failed" },
+        status: "failed",
+      },
+    },
+    {
+      type: "item.started",
+      item: {
+        id: "item_4",
+        type: "mcp_tool_call",
+        server: "opencode",
+        tool: "grep",
+        arguments: { pattern: "x" },
+        result: null,
+        error: null,
+        status: "in_progress",
+      },
+    },
+    {
+      type: "item.completed",
+      item: {
+        id: "item_4",
+        type: "mcp_tool_call",
+        server: "opencode",
+        tool: "grep",
+        arguments: { pattern: "x" },
+        result: {
+          content: [{ type: "text", text: "a.txt:1" }],
+          structured_content: null,
+        },
+        error: null,
+        status: "completed",
+      },
+    },
+    {
+      type: "item.completed",
+      item: { id: "item_5", type: "agent_message", text: fixtureText },
+    },
+    {
+      type: "turn.completed",
+      usage: {
+        input_tokens: 0,
+        cached_input_tokens: 0,
+        cache_write_input_tokens: 0,
+        output_tokens: 0,
+        reasoning_output_tokens: 0,
+      },
+    },
+  ]);
+  equal(outcome.saved, fixtureText);
   const start = outcome.requests.find((entry) => entry.path.includes("/start"));
   deepEqual(start?.data, {
     input: {
       sessionID: "ses_parent",
-      target: { type: "custom", instructions: "Check output" },
+      target: { type: "uncommittedChanges" },
       ephemeral: true,
     },
   });
@@ -344,8 +617,129 @@ await test("--json prints the review events and --ephemeral removes the session"
   );
 });
 
+await test("a failed review prints the failure twice around the message and leaves the file empty", async () => {
+  const human = await review(
+    "failed",
+    [skip, "--uncommitted", "-o", "result.txt"],
+    [],
+    {},
+  );
+  equal(human.code, 1);
+  equal(human.stdout, "");
+  equal(
+    human.stderr,
+    `${header(human.directory, "current changes")}${blocks(human.directory)}ERROR: Provider exploded\nopencode\n${interrupted}\nERROR: Provider exploded\n`,
+  );
+  equal(human.saved, "");
+  const json = await review("failed", [
+    skip,
+    "--json",
+    "--uncommitted",
+    "-o",
+    "result.txt",
+  ]);
+  equal(json.code, 1);
+  const lines = events(json.stdout);
+  deepEqual(lines.slice(-3), [
+    { type: "error", message: "Provider exploded" },
+    {
+      type: "item.completed",
+      item: { id: "item_5", type: "agent_message", text: interrupted },
+    },
+    { type: "turn.failed", error: { message: "Provider exploded" } },
+  ]);
+  equal(json.saved, "");
+});
+
+await test("an interrupted review prints the message and turn interrupted, and exits with 1", async () => {
+  const human = await review("interrupted", [
+    skip,
+    "--uncommitted",
+    "-o",
+    "result.txt",
+  ]);
+  equal(human.code, 1);
+  equal(human.stdout, "");
+  match(
+    human.stderr,
+    new RegExp(`opencode\\n${interrupted}\\nturn interrupted\\n$`),
+  );
+  equal(human.saved, "");
+  const json = await review("interrupted", [skip, "--json", "--uncommitted"]);
+  equal(json.code, 1);
+  const lines = events(json.stdout);
+  deepEqual(lines.at(-1), {
+    type: "item.completed",
+    item: { id: "item_5", type: "agent_message", text: interrupted },
+  });
+  equal(
+    lines.some(
+      (line) =>
+        String(line["type"]).startsWith("turn.") &&
+        line["type"] !== "turn.started",
+    ),
+    false,
+  );
+});
+
+await test("a review that completed with no answer prints the interrupted text and succeeds", async () => {
+  const outcome = await review("empty", [
+    skip,
+    "--uncommitted",
+    "-o",
+    "result.txt",
+  ]);
+  equal(outcome.code, 0);
+  equal(outcome.stdout, `${interrupted}\n`);
+  equal(outcome.saved, interrupted);
+  const quiet = await review("quiet", [skip, "--uncommitted"]);
+  equal(quiet.code, 0);
+});
+
+await test("the first Ctrl+C cancels the review and exits as interrupted", async () => {
+  const outcome = await review(
+    "hang-progress",
+    [skip, "--uncommitted", "-o", "result.txt"],
+    ["/api/rpc/review/progress"],
+  );
+  equal(outcome.code, 1);
+  match(outcome.calls, /\/api\/rpc\/review\/cancel/);
+  equal(outcome.stdout, "");
+  match(outcome.stderr, /turn interrupted\n$/);
+  equal(outcome.saved, "");
+});
+
+await test("a Ctrl+C before the review is admitted exits with 130 and prints nothing", async () => {
+  const session = await review(
+    "hang-session",
+    [skip, "--uncommitted"],
+    ["/api/session"],
+  );
+  equal(session.code, 130);
+  equal(session.stdout, "");
+  equal(session.stderr, "");
+  equal(session.calls.includes("/api/rpc/review/start"), false);
+  const start = await review(
+    "hang-start",
+    [skip, "--uncommitted", "--json"],
+    ["/review/start"],
+  );
+  equal(start.code, 130);
+  equal(start.stderr, "");
+  equal(start.calls.includes("/api/rpc/review/cancel"), false);
+});
+
+await test("a second Ctrl+C stops a review whose cancellation never answers", async () => {
+  const outcome = await review(
+    "hang-cancel",
+    [skip, "--uncommitted"],
+    ["/api/rpc/review/progress", "/api/rpc/review/cancel"],
+  );
+  equal(outcome.code, 130);
+});
+
 await test("OPENCODE_REVIEW_SERVER selects the OpenCode server", async () => {
-  const outcome = await review("ok", [], [], {
+  const outcome = await review("ok", [skip, "--uncommitted"], [], {
     env: { OPENCODE_REVIEW_SERVER: "http://127.0.0.1:4096" },
   });
   equal(outcome.code, 0);
@@ -354,85 +748,79 @@ await test("OPENCODE_REVIEW_SERVER selects the OpenCode server", async () => {
     equal(entry.server, "http://127.0.0.1:4096");
 });
 
-await test("--worktree moves the review into a new worktree session", async () => {
-  const outcome = await review("worktree", ["--worktree=topic"], [], {
-    git: true,
-    skipGitCheck: false,
-  });
-  equal(outcome.code, 0);
-  equal(outcome.stdout, "Review passed.\n");
-  deepEqual(
-    outcome.requests.map(({ method, path }) => `${method} ${path}`),
-    [
-      "POST /api/session",
-      "POST /api/worktree",
-      "DELETE /api/session/ses_parent",
-      "POST /api/session",
-      `POST ${rpc("start", "/fake/worktree")}`,
-      `POST ${rpc("wait", "/fake/worktree")}`,
-    ],
-  );
-  deepEqual(outcome.requests[1]?.data, {
-    projectID: "prj",
-    from: outcome.directory,
-    name: "topic",
-  });
-  deepEqual(outcome.requests[3]?.data, {
-    location: { directory: "/fake/worktree" },
-  });
-  deepEqual(outcome.requests[4]?.data, {
-    input: {
-      sessionID: "ses_worktree",
-      target: { type: "custom", instructions: "Check output" },
-    },
-  });
-});
-
 await test("a review that is still starting is retried until OpenCode accepts it", async () => {
-  const outcome = await review("unavailable", []);
+  const outcome = await review("unavailable", [skip, "--uncommitted"]);
   equal(outcome.code, 0);
-  equal(outcome.stdout, "Review passed.\n");
   equal(
     outcome.calls.split("\n").filter((call) => call.includes("/start")).length,
     3,
   );
 });
 
-await test("an interrupted review exits with the interrupt status", async () => {
-  const outcome = await review("interrupted", []);
-  equal(outcome.code, 130);
-  equal(outcome.stdout, "Review stopped.\n");
-});
-
-await test("errors from OpenCode reach the user and fail the command", async () => {
-  const rejected = await review("rejected", []);
+await test("errors from OpenCode reach the user with the Error prefix", async () => {
+  const rejected = await review("rejected", [skip, "--base", " "]);
   equal(rejected.code, 1);
-  match(rejected.stderr, /Wait for the current turn to finish/);
+  equal(rejected.stdout, "");
+  match(rejected.stderr, /^OpenCode Review v/);
+  match(
+    rejected.stderr,
+    /user\nchanges against ' '\nError: branch must not be empty\n$/,
+  );
   equal(rejected.calls.includes("/wait"), false);
 
-  const stderr = await review("stderr", []);
+  const stderr = await review("stderr", [skip, "--uncommitted"]);
   equal(stderr.code, 1);
-  match(stderr.stderr, /boom/);
+  match(stderr.stderr, /Error: boom\n$/);
 
-  const garbage = await review("garbage", []);
+  const garbage = await review("garbage", [skip, "--uncommitted"]);
   equal(garbage.code, 1);
-  match(garbage.stderr, /JSON/);
+  match(garbage.stderr, /^Error: Unexpected token/);
 
-  const malformed = await review("bad-session", []);
+  const malformed = await review("bad-session", [skip, "--uncommitted"]);
   equal(malformed.code, 1);
-  equal(malformed.stderr.length > 0, true);
+  match(malformed.stderr, /^Error: /);
   equal(malformed.calls.includes("/start"), false);
-});
 
-await test("invalid options are rejected before any request", async () => {
-  const outcome = await review("ok", ["--model", "reviewer"]);
-  equal(outcome.code, 1);
-  match(outcome.stderr, /--model must use provider\/model/);
-  deepEqual(outcome.requests, []);
+  const json = await review("rejected", [skip, "--json", "--base", " "]);
+  equal(json.code, 1);
+  equal(json.stdout, '{"type":"thread.started","thread_id":"ses_parent"}\n');
 });
 
 await test("a session that cannot be removed after an ephemeral review fails the command", async () => {
-  const outcome = await review("delete-fails", ["--ephemeral"]);
+  const outcome = await review("delete-fails", [
+    skip,
+    "--ephemeral",
+    "--uncommitted",
+  ]);
   equal(outcome.code, 1);
-  match(outcome.stderr, /cannot delete/);
+  match(outcome.stderr, /Error: cannot delete\n$/);
+});
+
+await test("the last message file is opened before the review and a failure to open it is reported", async () => {
+  const outcome = await review("ok", [
+    skip,
+    "--uncommitted",
+    "-o",
+    "missing/result.txt",
+  ]);
+  equal(outcome.code, 1);
+  match(
+    outcome.stderr,
+    /^Error: Failed to open last message file "missing\/result\.txt": No such file or directory \(os error 2\)\n$/,
+  );
+  deepEqual(outcome.requests, []);
+});
+
+await test("color can be forced on for the blocks written to stderr", async () => {
+  const outcome = await review("ok", [
+    skip,
+    "--uncommitted",
+    "--color",
+    "always",
+  ]);
+  equal(outcome.code, 0);
+  ok(outcome.stderr.includes("\u001b[1mworkdir:\u001b[0m "));
+  ok(outcome.stderr.includes("\u001b[3m\u001b[35mopencode\u001b[0m\n"));
+  const never = await review("ok", [skip, "--uncommitted", "--color", "never"]);
+  equal(never.stderr.includes("\u001b"), false);
 });

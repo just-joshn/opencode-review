@@ -1,10 +1,28 @@
 #!/usr/bin/env node
 import { execFile } from "node:child_process";
-import { readFileSync, realpathSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  writeSync,
+} from "node:fs";
+import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { promisify } from "node:util";
+import { getSystemErrorMessage, promisify } from "node:util";
 import { z } from "zod";
-import { cliArguments } from "./arguments.mjs";
+import {
+  helpText,
+  parseArguments,
+  targetFromText,
+  targetHint,
+  trimReviewText,
+  usageError,
+} from "./arguments.mjs";
+import { decodePrompt } from "./input.mjs";
+import { humanReporter, jsonReporter } from "./output.mjs";
 
 const exec = promisify(execFile);
 const errorResponse = z.object({
@@ -12,9 +30,17 @@ const errorResponse = z.object({
   type: z.string().optional(),
 });
 const sessionResponse = z.object({
-  data: z.object({ id: z.string(), projectID: z.string() }),
+  data: z.object({
+    id: z.string(),
+    model: z
+      .object({
+        providerID: z.string(),
+        id: z.string(),
+        variant: z.string().optional(),
+      })
+      .optional(),
+  }),
 });
-const worktreeResponse = z.object({ directory: z.string() });
 const rpcResponse = z.object({ output: z.unknown() });
 const admittedReview = z.looseObject({
   delegateSessionID: z.string(),
@@ -22,11 +48,41 @@ const admittedReview = z.looseObject({
 });
 const finishedReview = z.looseObject({
   text: z.string(),
+  error: z.string().optional(),
   turn: z.object({
     id: z.string(),
     status: z.enum(["interrupted", "completed", "failed"]),
   }),
 });
+const progressPage = z.object({
+  events: z.array(
+    z.looseObject({
+      seq: z.number(),
+      callID: z.string(),
+      tool: z.string(),
+      state: z.enum(["started", "completed", "failed"]),
+      input: z.record(z.string(), z.unknown()),
+      output: z.string().optional(),
+      error: z.string().optional(),
+      metadata: z.record(z.string(), z.unknown()).optional(),
+      startedAt: z.number(),
+      endedAt: z.number().optional(),
+    }),
+  ),
+  cursor: z.number(),
+  done: z.boolean(),
+});
+const packageInfo = z.object({ version: z.string() });
+
+/** Ends the process with a message that already has its final wording. */
+class Terminate extends Error {
+  /** @param {number} code @param {string} [text] */
+  constructor(code, text) {
+    super(text ?? "");
+    this.code = code;
+    this.text = text;
+  }
+}
 
 /** @param {unknown} error */
 function errorMessage(error) {
@@ -41,7 +97,7 @@ function decodeJson(text) {
 /**
  * @param {string} method
  * @param {string} path
- * @param {AbortSignal} signal
+ * @param {AbortSignal | undefined} signal
  * @param {object} [data]
  */
 async function request(method, path, signal, data) {
@@ -52,7 +108,7 @@ async function request(method, path, signal, data) {
   try {
     const { stdout } = await exec("opencode", args, {
       maxBuffer: 4 * 1024 * 1024,
-      signal,
+      ...(signal === undefined ? {} : { signal }),
     });
     return stdout.trim() === "" ? undefined : decodeJson(stdout);
   } catch (error) {
@@ -88,12 +144,6 @@ async function request(method, path, signal, data) {
   }
 }
 
-/** @param {string} path @param {object} data @param {AbortSignal} signal */
-const post = (path, data, signal) => request("POST", path, signal, data);
-/** @param {string} sessionID @param {AbortSignal} signal */
-const remove = (sessionID, signal) =>
-  request("DELETE", `/api/session/${encodeURIComponent(sessionID)}`, signal);
-
 /** @param {() => Promise<unknown>} start @param {AbortSignal} signal */
 async function startReview(start, signal) {
   const deadline = Date.now() + 5_000;
@@ -114,152 +164,302 @@ async function startReview(start, signal) {
   }
 }
 
-async function main() {
-  const options = cliArguments(process.argv.slice(2), () =>
-    readFileSync(0, "utf8"),
-  );
-  if (options.help === true) {
-    console.log(`Usage: opencode-review [OPTIONS] (--uncommitted | --base BRANCH | --commit SHA | INSTRUCTIONS | -)
-
-  --title TITLE                 Display title for a commit review
-  -m, --model PROVIDER/MODEL    Select the session model, optionally with #variant
-  -w, --worktree[=NAME]          Start in a managed Git worktree
-  --skip-git-repo-check          Allow custom targets outside Git
-  --json                        Print review events as JSON Lines
-  --ephemeral                   Remove temporary sessions when the review ends
-  -o, --output-last-message FILE Save the formatted review result`);
-    return;
+/** @param {string} directory */
+function insideRepository(directory) {
+  for (let current = directory; ; current = dirname(current)) {
+    if (existsSync(join(current, ".git"))) return true;
+    if (dirname(current) === current) return false;
   }
+}
 
-  let directory = realpathSync(process.cwd());
-  /** @param {AbortSignal} signal */
-  const createSession = async (signal) => {
-    const response = await post(
-      "/api/session",
-      { location: { directory }, model: options.model },
-      signal,
+/** @param {string} path */
+function openLastMessage(path) {
+  try {
+    return openSync(path, "w");
+  } catch (error) {
+    const errno =
+      typeof error === "object" && error !== null && "errno" in error
+        ? Number(error.errno)
+        : 0;
+    const reason = getSystemErrorMessage(errno);
+    const detail = `${reason.charAt(0).toUpperCase()}${reason.slice(1)} (os error ${String(Math.abs(errno))})`;
+    throw new Terminate(
+      1,
+      `Error: Failed to open last message file ${JSON.stringify(path)}: ${detail}`,
     );
-    return sessionResponse.parse(response).data;
-  };
-  let root;
-  if (options.skipGitRepoCheck !== true || options.worktree !== undefined) {
-    root = (
-      await exec("git", ["rev-parse", "--show-toplevel"], {
-        cwd: directory,
-      }).catch((/** @type {unknown} */ error) => {
-        throw new Error(
-          "Run code review inside a Git worktree, or pass --skip-git-repo-check.",
-          { cause: error },
-        );
-      })
-    ).stdout.trimEnd();
   }
+}
 
-  /** @param {string} method @param {object} input @param {AbortSignal} signal */
-  const rpc = async (method, input, signal) => {
-    const location = `?location%5Bdirectory%5D=${encodeURIComponent(directory)}`;
-    return rpcResponse.parse(
-      await post(`/api/rpc/review/${method}${location}`, { input }, signal),
-    ).output;
+/** @param {number} descriptor */
+function isStdout(descriptor) {
+  try {
+    const out = fstatSync(1);
+    const file = fstatSync(descriptor);
+    return out.dev === file.dev && out.ino === file.ino;
+  } catch {
+    return false;
+  }
+}
+
+function readStdin() {
+  let bytes;
+  try {
+    bytes = readFileSync(0);
+  } catch (error) {
+    throw new Terminate(
+      1,
+      `Failed to read prompt from stdin: ${errorMessage(error)}`,
+    );
+  }
+  const decoded = decodePrompt(bytes);
+  if ("error" in decoded) {
+    throw new Terminate(
+      1,
+      `Failed to read prompt from stdin: ${decoded.error}`,
+    );
+  }
+  if (trimReviewText(decoded.text) === "")
+    throw new Terminate(1, "No prompt provided via stdin.");
+  return decoded.text;
+}
+
+/** @param {import("./arguments.mjs").Options} options @returns {import("./schema.js").ReviewTarget} */
+function resolveTarget(options) {
+  if (options.uncommitted) return { type: "uncommittedChanges" };
+  if (options.base !== undefined)
+    return { type: "baseBranch", branch: options.base };
+  if (options.commit !== undefined) {
+    return {
+      type: "commit",
+      sha: options.commit,
+      ...(options.title === undefined ? {} : { title: options.title }),
+    };
+  }
+  if (options.prompt === undefined) {
+    throw new Terminate(
+      1,
+      "Error: Specify --uncommitted, --base, --commit, or provide custom review instructions",
+    );
+  }
+  try {
+    return targetFromText(
+      options.prompt === "-" ? readStdin() : options.prompt,
+    );
+  } catch (error) {
+    if (error instanceof Terminate) throw error;
+    throw new Terminate(1, "Error: Review prompt cannot be empty");
+  }
+}
+
+/** @param {string | undefined} text */
+function modelOption(text) {
+  if (text === undefined) return undefined;
+  const [, providerID, id, variant] =
+    /^([^/#\s]+)\/([^#\s]+)(?:#([^#\s]+))?$/.exec(text) ?? [];
+  if (providerID === undefined || id === undefined) {
+    throw new Terminate(
+      1,
+      "Error: --model must use provider/model or provider/model#variant",
+    );
+  }
+  return { providerID, id, ...(variant === undefined ? {} : { variant }) };
+}
+
+/** @param {string} text */
+const toStdout = (text) => {
+  process.stdout.write(text);
+};
+/** @param {string} text */
+const toStderr = (text) => {
+  process.stderr.write(text);
+};
+
+/**
+ * @param {import("./arguments.mjs").Options} options
+ * @param {import("./schema.js").ReviewTarget} target
+ * @param {number | undefined} lastMessage
+ */
+async function review(options, target, lastMessage) {
+  const directory = realpathSync(process.cwd());
+  const model = modelOption(options.model);
+  const manifest = [
+    new URL("../package.json", import.meta.url),
+    new URL("../../package.json", import.meta.url),
+  ].find((candidate) => existsSync(candidate));
+  const { version } = packageInfo.parse(
+    decodeJson(readFileSync(manifest ?? "package.json", "utf8")),
+  );
+  const color =
+    options.color === "always" ||
+    (options.color === "auto" && process.stderr.isTTY);
+  const reporter = options.json
+    ? jsonReporter(toStdout)
+    : humanReporter({
+        write: toStderr,
+        color,
+        version,
+        directory,
+        stdoutTerminal: process.stdout.isTTY,
+        stderrTerminal: process.stderr.isTTY,
+      });
+
+  const before = new AbortController();
+  let interrupts = 0;
+  /** @type {(() => Promise<unknown>) | undefined} */
+  let cancel;
+  const onInterrupt = () => {
+    interrupts += 1;
+    if (interrupts > 1) process.exit(130);
+    if (cancel === undefined) before.abort();
+    else void cancel().catch(() => undefined);
   };
-  const stop = new AbortController();
-  const force = new AbortController();
-  const interrupt = () => {
-    if (stop.signal.aborted) force.abort();
-    stop.abort();
-  };
-  process.on("SIGINT", interrupt);
+  process.on("SIGINT", onInterrupt);
+
   /** @type {string | undefined} */
   let sessionID;
-  /** @type {z.infer<typeof admittedReview> | undefined} */
-  let admitted;
-  /** @type {z.infer<typeof finishedReview> | undefined} */
-  let result;
   try {
-    try {
-      const session = await createSession(stop.signal);
-      sessionID = session.id;
-      if (options.worktree !== undefined) {
-        const worktree = worktreeResponse.parse(
-          await post(
-            "/api/worktree",
-            {
-              projectID: session.projectID,
-              from: root,
-              name: options.worktree.name,
-            },
-            stop.signal,
-          ),
-        );
-        await remove(sessionID, force.signal);
-        sessionID = undefined;
-        directory = worktree.directory;
-        sessionID = (await createSession(stop.signal)).id;
-      }
-      stop.signal.throwIfAborted();
-      const parent = sessionID;
-      admitted = await startReview(
-        () =>
-          rpc(
-            "start",
-            {
-              sessionID: parent,
-              target: options.target,
-              ephemeral: options.ephemeral,
-            },
-            force.signal,
-          ),
-        force.signal,
-      );
-      if (options.json === true) {
-        console.log(JSON.stringify({ type: "review.entered", ...admitted }));
-      }
-      result = finishedReview.parse(
-        await rpc("wait", { sessionID, turnID: admitted.turn.id }, stop.signal),
-      );
-    } catch (error) {
-      if (!stop.signal.aborted) throw error;
-    }
-    if (result === undefined && admitted !== undefined) {
-      const run = { sessionID, delegateSessionID: admitted.delegateSessionID };
-      await rpc("cancel", run, force.signal);
-      result = finishedReview.parse(
-        await rpc(
-          "wait",
-          { sessionID, turnID: admitted.turn.id },
-          force.signal,
+    /** @param {string} method @param {object} input @param {AbortSignal} [signal] */
+    const rpc = async (method, input, signal) =>
+      rpcResponse.parse(
+        await request(
+          "POST",
+          `/api/rpc/review/${method}?location%5Bdirectory%5D=${encodeURIComponent(directory)}`,
+          signal,
+          { input },
         ),
+      ).output;
+    const session = sessionResponse.parse(
+      await request("POST", "/api/session", before.signal, {
+        location: { directory },
+        ...(model === undefined ? {} : { model }),
+      }),
+    ).data;
+    sessionID = session.id;
+    const parent = session.id;
+    const effective = session.model;
+    reporter.start({
+      sessionID: parent,
+      model: effective?.id ?? "default",
+      provider: effective?.providerID ?? "default",
+      effort:
+        effective?.variant === undefined || effective.variant === "default"
+          ? "none"
+          : effective.variant,
+      hint: targetHint(target),
+    });
+    before.signal.throwIfAborted();
+    const admitted = await startReview(
+      () =>
+        rpc(
+          "start",
+          {
+            sessionID: parent,
+            target,
+            ...(options.ephemeral ? { ephemeral: true } : {}),
+          },
+          before.signal,
+        ),
+      before.signal,
+    );
+    cancel = () =>
+      rpc("cancel", {
+        sessionID: parent,
+        delegateSessionID: admitted.delegateSessionID,
+      });
+    if (interrupts > 0) void cancel().catch(() => undefined);
+    reporter.turnStarted();
+
+    let after = 0;
+    for (;;) {
+      const page = progressPage.parse(
+        await rpc("progress", {
+          sessionID: parent,
+          turnID: admitted.turn.id,
+          after,
+        }),
       );
+      for (const item of page.events) reporter.item(item);
+      after = page.cursor;
+      if (page.done) break;
     }
-    if (result === undefined) {
-      process.exitCode = 130;
-      return;
-    }
-    if (options.json === true)
-      console.log(JSON.stringify({ type: "review.exited", ...result }));
-    else console.log(result.text);
-    if (options.output !== undefined && options.output !== "")
-      writeFileSync(options.output, result.text);
-    if (result.turn.status === "interrupted") process.exitCode = 130;
-    else if (result.turn.status === "failed") process.exitCode = 1;
+    const report = finishedReview.parse(
+      await rpc("wait", { sessionID: parent, turnID: admitted.turn.id }),
+    );
+    const outcome = {
+      status: report.turn.status,
+      text: report.text,
+      error: report.error,
+    };
+    const printed = reporter.finish(outcome);
+    if (printed !== undefined) toStdout(`${printed}\n`);
+    if (
+      lastMessage !== undefined &&
+      outcome.status === "completed" &&
+      !(printed !== undefined && isStdout(lastMessage))
+    )
+      writeSync(lastMessage, outcome.text);
+    if (outcome.status !== "completed") process.exitCode = 1;
   } catch (error) {
-    if (!force.signal.aborted) throw error;
+    if (!before.signal.aborted) throw error;
     process.exitCode = 130;
   } finally {
-    if (options.ephemeral === true && sessionID !== undefined) {
-      await remove(sessionID, force.signal).catch(
-        (/** @type {unknown} */ error) => {
-          if (!force.signal.aborted) throw error;
-        },
-      );
+    process.off("SIGINT", onInterrupt);
+    if (options.ephemeral && sessionID !== undefined) {
+      await request(
+        "DELETE",
+        `/api/session/${encodeURIComponent(sessionID)}`,
+        undefined,
+      ).catch((/** @type {unknown} */ error) => {
+        if (!before.signal.aborted) throw error;
+      });
     }
-    process.off("SIGINT", interrupt);
+  }
+}
+
+async function main() {
+  const parsed = parseArguments(process.argv.slice(2));
+  if (parsed.kind === "help") {
+    toStdout(helpText);
+    return;
+  }
+  if (parsed.kind === "error") {
+    toStderr(usageError(parsed));
+    process.exitCode = 2;
+    return;
+  }
+  const { options } = parsed;
+  if (options.worktree)
+    throw new Terminate(
+      1,
+      "Error: `--worktree` is not supported for code review",
+    );
+  const target = resolveTarget(options);
+  if (
+    !options.skipGitRepoCheck &&
+    !insideRepository(realpathSync(process.cwd()))
+  ) {
+    throw new Terminate(
+      1,
+      "Not inside a trusted directory and --skip-git-repo-check was not specified.",
+    );
+  }
+  const lastMessage =
+    options.output === undefined ? undefined : openLastMessage(options.output);
+  try {
+    await review(options, target, lastMessage);
+  } finally {
+    if (lastMessage !== undefined) closeSync(lastMessage);
   }
 }
 
 try {
   await main();
 } catch (error) {
-  console.error(errorMessage(error));
-  process.exitCode = 1;
+  if (error instanceof Terminate) {
+    if (error.text !== undefined) toStderr(`${error.text}\n`);
+    process.exitCode = error.code;
+  } else {
+    toStderr(`Error: ${errorMessage(error)}\n`);
+    process.exitCode = 1;
+  }
 }

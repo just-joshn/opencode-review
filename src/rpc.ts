@@ -26,6 +26,7 @@ export const exited = started.extend({
   review_output: reviewOutput.nullable(),
   review: z.string(),
   text: z.string(),
+  error: z.string().optional(),
 });
 
 export type Started = z.infer<typeof started>;

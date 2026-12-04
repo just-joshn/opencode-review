@@ -66,6 +66,11 @@ type ContextMessage =
       readonly metadata?: Readonly<Record<string, unknown>> | undefined;
     }
   | {
+      readonly type: "idle";
+      readonly outcome: "succeeded" | "failed" | "interrupted";
+      readonly error?: { readonly message: string } | undefined;
+    }
+  | {
       readonly type:
         | "agent-switched"
         | "model-switched"
@@ -74,8 +79,7 @@ type ContextMessage =
         | "system"
         | "skill"
         | "shell"
-        | "compaction"
-        | "idle";
+        | "compaction";
     };
 interface ToolContext {
   readonly agent: string;
@@ -251,6 +255,7 @@ export interface Host {
 }
 
 const reviewer = "opencode-review";
+const failureFallback = "The reviewer failed.";
 const gitTool = "review_git";
 const readTools = new Set(["read", "glob", "grep", gitTool]);
 const blockedTool =
@@ -287,6 +292,7 @@ export async function setup(ctx: Host) {
   const waiting = new Map<string, Promise<Exited>>();
   const delegates = new Map<string, Started>();
   const ephemeral = new Map<string, Exited>();
+  const startFailures = new Map<string, string>();
   const calls = new Map<string, Map<string, string>>();
   const configuredModel: unknown = ctx.options["review_model"];
   const [, providerID, id, explicitVariant] =
@@ -466,30 +472,42 @@ export async function setup(ctx: Host) {
     const child = { sessionID: run.delegateSessionID };
     const signal = lifecycle.signal;
     const options = { signal };
-    const outcome = await ctx.session
-      .wait(child, options)
-      .then(async () => (await ctx.session.get(child, options)).outcome)
-      .catch((error: unknown) => {
-        if (!isMissingSession(error)) throw error;
-        return "interrupted" as const;
-      });
+    const startFailure = startFailures.get(run.delegateSessionID);
+    startFailures.delete(run.delegateSessionID);
+    const outcome =
+      startFailure === undefined
+        ? await ctx.session
+            .wait(child, options)
+            .then(async () => (await ctx.session.get(child, options)).outcome)
+            .catch((error: unknown) => {
+              if (!isMissingSession(error)) throw error;
+              return "interrupted" as const;
+            })
+        : "interrupted";
     const messages =
-      outcome === "succeeded"
+      outcome === "succeeded" || outcome === "failed"
         ? await ctx.session.context(child, { signal })
         : [];
     let raw: string | null = null;
-    for (const message of messages.toReversed()) {
-      if (
-        message.type !== "assistant" ||
-        !message.finish ||
-        message.finish === "tool-calls"
-      )
-        continue;
-      const parts = message.content.filter((part) => part.type === "text");
-      if (parts.length) {
-        raw = parts.map((part) => part.text).join("");
-        break;
+    let failure: string | undefined = startFailure;
+    if (outcome === "succeeded") {
+      for (const message of messages.toReversed()) {
+        if (
+          message.type !== "assistant" ||
+          !message.finish ||
+          message.finish === "tool-calls"
+        )
+          continue;
+        const parts = message.content.filter((part) => part.type === "text");
+        if (parts.length) {
+          raw = parts.map((part) => part.text).join("");
+          break;
+        }
       }
+    }
+    if (outcome === "failed") {
+      const idle = messages.findLast((message) => message.type === "idle");
+      failure = idle?.error?.message ?? failureFallback;
     }
     const output = raw === null ? null : parseOutput(raw);
     const status =
@@ -498,20 +516,21 @@ export async function setup(ctx: Host) {
         : outcome === "failed"
           ? "failed"
           : "interrupted";
-    const rendered = formatExit(
-      status === "interrupted" ? null : (output ?? parseOutput("")),
-    );
+    const rendered = formatExit(output);
     const report: Exited = {
       ...run,
       turn: { id: run.turn.id, status },
       review_output: output,
       review: rendered.review,
       text: rendered.text,
+      ...(failure === undefined ? {} : { error: failure }),
     };
-    if (run.ephemeral === true) {
+    if (run.ephemeral === true || startFailure !== undefined) {
       await ctx.session.remove(child).catch((error: unknown) => {
         if (!isMissingSession(error)) throw error;
       });
+    }
+    if (run.ephemeral === true) {
       ephemeral.set(run.sessionID, report);
     } else {
       const persisted = json.parse(report);
@@ -623,15 +642,22 @@ export async function setup(ctx: Host) {
         }
         await ctx.storage.set(activeKey(sessionID), json.parse(run));
         delegates.set(child.id, run);
+      } catch (error) {
+        await release(run);
+        await ctx.session.remove({ sessionID: child.id });
+        throw error;
+      }
+      try {
         await ctx.session.prompt({
           sessionID: child.id,
           id: run.turn.id,
           text: targetPrompt(target, sha),
         });
       } catch (error) {
-        await release(run);
-        await ctx.session.remove({ sessionID: child.id });
-        throw error;
+        startFailures.set(
+          child.id,
+          error instanceof Error ? error.message : String(error),
+        );
       }
       try {
         await registration.events.emit("entered", run);

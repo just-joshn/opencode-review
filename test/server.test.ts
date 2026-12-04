@@ -626,25 +626,31 @@ await test("a second review is refused while the first one is running", async (t
   await rpc.wait({ sessionID: "ses_parent", turnID: next.turn.id });
 });
 
-await test("a failed prompt removes the child session and leaves the parent free", async (t) => {
+await test("a reviewer that cannot start ends as an interrupted review", async (t) => {
   const { fake, rpc } = await boot(t);
   fake.control.failPrompt = new Error("The model is down");
-  await failure(
-    rpc.start({ sessionID: "ses_parent", target: custom }),
-    /The model is down/,
+  const run = await rpc.start({ sessionID: "ses_parent", target: custom });
+  const report = await rpc.wait({
+    sessionID: "ses_parent",
+    turnID: run.turn.id,
+  });
+  equal(report.turn.status, "interrupted");
+  equal(report.error, "The model is down");
+  equal(report.review, "Reviewer failed to output a response.");
+  match(report.text, /Review was interrupted/);
+  await until(
+    () => fake.emitted.some((event) => event.name === "exited"),
+    "the exit event",
   );
   deepEqual(fake.removed, ["ses_child_1"]);
   equal(fake.storage.has("active/ses_parent"), false);
-  deepEqual(fake.emitted, []);
-  deepEqual(await rpc.status({ sessionID: "ses_parent" }), {
-    active: null,
-    latest: null,
-  });
+  equal(fake.synthetics.length, 1);
+  equal(fake.emitted.at(-1)?.name, "exited");
   fake.control.failPrompt = undefined;
-  const run = await rpc.start({ sessionID: "ses_parent", target: custom });
-  equal(run.delegateSessionID, "ses_child_2");
-  fake.finish(run.delegateSessionID, "succeeded", reply);
-  await rpc.wait({ sessionID: "ses_parent", turnID: run.turn.id });
+  const next = await rpc.start({ sessionID: "ses_parent", target: custom });
+  equal(next.delegateSessionID, "ses_child_2");
+  fake.finish(next.delegateSessionID, "succeeded", reply);
+  await rpc.wait({ sessionID: "ses_parent", turnID: next.turn.id });
 });
 
 await test("while a review is starting the session refuses new work", async (t) => {
@@ -735,18 +741,36 @@ await test("cancel interrupts the reviewer and reports an interrupted review", a
 await test("a failed or silent reviewer is reported as such", async (t) => {
   const { fake, rpc } = await boot(t);
   const failed = await rpc.start({ sessionID: "ses_parent", target: custom });
-  fake.find(failed.delegateSessionID).messages.push({
-    type: "assistant",
-    finish: "stop",
-    content: [{ type: "text", text: reply }],
-  });
+  fake.find(failed.delegateSessionID).messages.push(
+    {
+      type: "assistant",
+      finish: "stop",
+      content: [{ type: "text", text: reply }],
+    },
+    { type: "idle", outcome: "failed", error: { message: "Provider down" } },
+  );
   fake.finish(failed.delegateSessionID, "failed");
   const failedReport = await rpc.wait({
     sessionID: "ses_parent",
     turnID: failed.turn.id,
   });
   equal(failedReport.turn.status, "failed");
-  equal(failedReport.text, "Reviewer failed to output a response.");
+  equal(failedReport.error, "Provider down");
+  equal(failedReport.review_output, null);
+  equal(failedReport.review, "Reviewer failed to output a response.");
+  match(failedReport.text, /Review was interrupted/);
+  match(fake.synthetics.at(-1)?.text ?? "", /interrupted/);
+
+  const unexplained = await rpc.start({
+    sessionID: "ses_parent",
+    target: custom,
+  });
+  fake.finish(unexplained.delegateSessionID, "failed");
+  const unexplainedReport = await rpc.wait({
+    sessionID: "ses_parent",
+    turnID: unexplained.turn.id,
+  });
+  equal(unexplainedReport.error, "The reviewer failed.");
 
   const silent = await rpc.start({ sessionID: "ses_parent", target: custom });
   fake.finish(silent.delegateSessionID, "succeeded");
@@ -756,7 +780,10 @@ await test("a failed or silent reviewer is reported as such", async (t) => {
   });
   equal(silentReport.turn.status, "completed");
   equal(silentReport.review_output, null);
-  equal(silentReport.text, "Reviewer failed to output a response.");
+  equal(silentReport.review, "Reviewer failed to output a response.");
+  match(silentReport.text, /Review was interrupted/);
+  equal(silentReport.error, undefined);
+  match(fake.synthetics.at(-1)?.text ?? "", /interrupted/);
 
   const prose = await rpc.start({ sessionID: "ses_parent", target: custom });
   const child = fake.find(prose.delegateSessionID);

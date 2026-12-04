@@ -38,8 +38,13 @@ function decodeJson(text) {
   return JSON.parse(text);
 }
 
-/** @param {string} method @param {string} path @param {object} [data] */
-async function request(method, path, data) {
+/**
+ * @param {string} method
+ * @param {string} path
+ * @param {AbortSignal} signal
+ * @param {object} [data]
+ */
+async function request(method, path, signal, data) {
   const server = process.env["OPENCODE_REVIEW_SERVER"] ?? "";
   const args = server === "" ? [] : ["--server", server];
   args.push("api", method, path);
@@ -47,6 +52,7 @@ async function request(method, path, data) {
   try {
     const { stdout } = await exec("opencode", args, {
       maxBuffer: 4 * 1024 * 1024,
+      signal,
     });
     return stdout.trim() === "" ? undefined : decodeJson(stdout);
   } catch (error) {
@@ -82,14 +88,14 @@ async function request(method, path, data) {
   }
 }
 
-/** @param {string} path @param {object} data */
-const post = (path, data) => request("POST", path, data);
-/** @param {string} sessionID */
-const remove = (sessionID) =>
-  request("DELETE", `/api/session/${encodeURIComponent(sessionID)}`);
+/** @param {string} path @param {object} data @param {AbortSignal} signal */
+const post = (path, data, signal) => request("POST", path, signal, data);
+/** @param {string} sessionID @param {AbortSignal} signal */
+const remove = (sessionID, signal) =>
+  request("DELETE", `/api/session/${encodeURIComponent(sessionID)}`, signal);
 
-/** @param {() => Promise<unknown>} start */
-async function startReview(start) {
+/** @param {() => Promise<unknown>} start @param {AbortSignal} signal */
+async function startReview(start, signal) {
   const deadline = Date.now() + 5_000;
   for (;;) {
     try {
@@ -103,7 +109,7 @@ async function startReview(start) {
         Date.now() >= deadline
       )
         throw error;
-      await delay(200);
+      await delay(200, undefined, { signal });
     }
   }
 }
@@ -126,11 +132,13 @@ async function main() {
   }
 
   let directory = realpathSync(process.cwd());
-  const createSession = async () => {
-    const response = await post("/api/session", {
-      location: { directory },
-      model: options.model,
-    });
+  /** @param {AbortSignal} signal */
+  const createSession = async (signal) => {
+    const response = await post(
+      "/api/session",
+      { location: { directory }, model: options.model },
+      signal,
+    );
     return sessionResponse.parse(response).data;
   };
   let root;
@@ -147,78 +155,104 @@ async function main() {
     ).stdout.trimEnd();
   }
 
+  /** @param {string} method @param {object} input @param {AbortSignal} signal */
+  const rpc = async (method, input, signal) => {
+    const location = `?location%5Bdirectory%5D=${encodeURIComponent(directory)}`;
+    return rpcResponse.parse(
+      await post(`/api/rpc/review/${method}${location}`, { input }, signal),
+    ).output;
+  };
+  const stop = new AbortController();
+  const force = new AbortController();
+  const interrupt = () => {
+    if (stop.signal.aborted) force.abort();
+    stop.abort();
+  };
+  process.on("SIGINT", interrupt);
   /** @type {string | undefined} */
   let sessionID;
   /** @type {z.infer<typeof admittedReview> | undefined} */
   let admitted;
-  /** @param {string} method @param {object} input */
-  const rpc = async (method, input) => {
-    const location = `?location%5Bdirectory%5D=${encodeURIComponent(directory)}`;
-    return rpcResponse.parse(
-      await post(`/api/rpc/review/${method}${location}`, { input }),
-    ).output;
-  };
-  const interruptRequest = new AbortController();
-  const interruptionRequested = () => interruptRequest.signal.aborted;
-  /** @type {Promise<unknown> | undefined} */
-  let cancellation;
-  const interrupt = () => {
-    interruptRequest.abort();
-    if (admitted !== undefined && sessionID !== undefined) {
-      cancellation ??= rpc("cancel", {
-        sessionID,
-        delegateSessionID: admitted.delegateSessionID,
-      }).catch((/** @type {unknown} */ error) => {
-        console.error(errorMessage(error));
-      });
-    }
-  };
-  process.on("SIGINT", interrupt);
+  /** @type {z.infer<typeof finishedReview> | undefined} */
+  let result;
   try {
-    const session = await createSession();
-    sessionID = session.id;
-    if (options.worktree !== undefined && !interruptionRequested()) {
-      const worktree = worktreeResponse.parse(
-        await post("/api/worktree", {
-          projectID: session.projectID,
-          from: root,
-          name: options.worktree.name,
-        }),
+    try {
+      const session = await createSession(stop.signal);
+      sessionID = session.id;
+      if (options.worktree !== undefined) {
+        const worktree = worktreeResponse.parse(
+          await post(
+            "/api/worktree",
+            {
+              projectID: session.projectID,
+              from: root,
+              name: options.worktree.name,
+            },
+            stop.signal,
+          ),
+        );
+        await remove(sessionID, force.signal);
+        sessionID = undefined;
+        directory = worktree.directory;
+        sessionID = (await createSession(stop.signal)).id;
+      }
+      stop.signal.throwIfAborted();
+      const parent = sessionID;
+      admitted = await startReview(
+        () =>
+          rpc(
+            "start",
+            {
+              sessionID: parent,
+              target: options.target,
+              ephemeral: options.ephemeral,
+            },
+            force.signal,
+          ),
+        force.signal,
       );
-      await remove(sessionID);
-      sessionID = undefined;
-      directory = worktree.directory;
-      sessionID = (await createSession()).id;
+      if (options.json === true) {
+        console.log(JSON.stringify({ type: "review.entered", ...admitted }));
+      }
+      result = finishedReview.parse(
+        await rpc("wait", { sessionID, turnID: admitted.turn.id }, stop.signal),
+      );
+    } catch (error) {
+      if (!stop.signal.aborted) throw error;
     }
-    if (interruptionRequested()) {
+    if (result === undefined && admitted !== undefined) {
+      const run = { sessionID, delegateSessionID: admitted.delegateSessionID };
+      await rpc("cancel", run, force.signal);
+      result = finishedReview.parse(
+        await rpc(
+          "wait",
+          { sessionID, turnID: admitted.turn.id },
+          force.signal,
+        ),
+      );
+    }
+    if (result === undefined) {
       process.exitCode = 130;
       return;
     }
-    admitted = await startReview(() =>
-      rpc("start", {
-        sessionID,
-        target: options.target,
-        ephemeral: options.ephemeral,
-      }),
-    );
-    if (interruptionRequested()) interrupt();
-    if (options.json === true) {
-      console.log(JSON.stringify({ type: "review.entered", ...admitted }));
-    }
-    const result = finishedReview.parse(
-      await rpc("wait", { sessionID, turnID: admitted.turn.id }),
-    );
     if (options.json === true)
       console.log(JSON.stringify({ type: "review.exited", ...result }));
     else console.log(result.text);
+    if (options.output !== undefined && options.output !== "")
+      writeFileSync(options.output, result.text);
     if (result.turn.status === "interrupted") process.exitCode = 130;
     else if (result.turn.status === "failed") process.exitCode = 1;
-    else if (options.output !== undefined && options.output !== "")
-      writeFileSync(options.output, result.text);
+  } catch (error) {
+    if (!force.signal.aborted) throw error;
+    process.exitCode = 130;
   } finally {
-    await cancellation;
-    if (options.ephemeral === true && sessionID !== undefined)
-      await remove(sessionID);
+    if (options.ephemeral === true && sessionID !== undefined) {
+      await remove(sessionID, force.signal).catch(
+        (/** @type {unknown} */ error) => {
+          if (!force.signal.aborted) throw error;
+        },
+      );
+    }
     process.off("SIGINT", interrupt);
   }
 }
